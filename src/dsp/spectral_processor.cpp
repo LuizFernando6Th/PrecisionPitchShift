@@ -36,6 +36,17 @@ double meanSquare(const std::vector<double>& w) {
     return s / static_cast<double>(w.size());
 }
 
+// Wrap a phase to [-pi, pi] in O(1). The argument below is (phase difference - 2*pi*hop*k/N), which reaches ~1.3e4 rad
+// at 192 kHz / N=16384, so the while-loop wrapPi() of phase_processor.h iterated up to ~2000 times per bin per frame
+// (it was ~60% of the render time). Not bit-identical to that loop (which accumulates ~1e-11 rad of rounding error);
+// the difference is far below float32 resolution.
+static inline double wrapPiFast(double x) {
+    x -= kTwoPi * std::nearbyint(x * (1.0 / kTwoPi));
+    if (x > 3.14159265358979323846) x -= kTwoPi;
+    else if (x < -3.14159265358979323846) x += kTwoPi;
+    return x;
+}
+
 void estimateTrueFrequencies(const double* anaPhase, const double* prevAna,
                              double* trueFreq, std::size_t numBins,
                              std::size_t fftSize, int hop) {
@@ -43,7 +54,7 @@ void estimateTrueFrequencies(const double* anaPhase, const double* prevAna,
                              static_cast<double>(fftSize);
     for (std::size_t k = 0; k < numBins; ++k) {
         const double omega = omegaStep * static_cast<double>(k);
-        const double delta = wrapPi(anaPhase[k] - prevAna[k] - omega);
+        const double delta = wrapPiFast(anaPhase[k] - prevAna[k] - omega);
         trueFreq[k] =
             (omega + delta) / static_cast<double>(hop); // rad per sample
     }

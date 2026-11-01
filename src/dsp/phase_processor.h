@@ -37,6 +37,7 @@ struct PhaseState {
     std::vector<char> prevRateValid;  // true once a previous rate exists
     std::vector<char> anchored;       // scratch: attack-anchored output bins
     std::vector<std::size_t> peaks;   // scratch: current-frame analysis peaks
+    std::vector<int> pkLeft, pkRight; // scratch: nearest-peak lookup (see buildPeakLookup)
     bool initialized = false;
     std::size_t anchoredBins = 0; // bins anchored in the last propagate call
     std::size_t guideSwitches = 0; // guide changes in the last frame
@@ -51,6 +52,7 @@ struct PhaseState {
         prevRateValid.assign(numBins, 0);
         anchored.assign(numBins, 0);
         peaks.assign((numBins + 1) / 2, 0);
+        pkLeft.assign(numBins, -1); pkRight.assign(numBins, -1);
         initialized = false;
         anchoredBins = 0;
         guideSwitches = 0;
@@ -136,6 +138,7 @@ struct SharedRotation {
     std::vector<double> prevMagRef;
     std::vector<char> anchored;
     std::vector<std::size_t> peaks;
+    std::vector<int> pkLeft, pkRight; // scratch: nearest-peak lookup (see buildPeakLookup)
     std::size_t peakCount = 0;
     std::size_t anchoredBins = 0;
     std::size_t guideSwitches = 0; // guide changes in the last frame (diagnostic)
@@ -146,6 +149,7 @@ struct SharedRotation {
         rateValid.assign(nb, 0); rateValidNew.assign(nb, 0);
         guide.assign(nb, -1); prevMagRef.assign(nb, 0.0);
         anchored.assign(nb, 0); peaks.assign((nb + 1) / 2, 0);
+        pkLeft.assign(nb, -1); pkRight.assign(nb, -1);
         peakCount = 0; anchoredBins = 0; guideSwitches = 0; initialized = false;
     }
     void reset() { resize(rot.size()); }

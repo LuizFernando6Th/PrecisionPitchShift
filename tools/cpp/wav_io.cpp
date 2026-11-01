@@ -115,7 +115,9 @@ bool write(const std::string& path, const AudioFile& in, int bitDepth, std::stri
     data.reserve(frames * in.numChannels * bytesPerSample);
     for (std::size_t n = 0; n < frames; ++n) {
         for (int c = 0; c < in.numChannels; ++c) {
-            double v = std::max(-1.0, std::min(1.0, in.channels[c][n]));
+            // 32-bit float keeps the raw value (no clamp): clipping only applies to integer PCM.
+            double v = (bitDepth == 32) ? in.channels[c][n]
+                                        : std::max(-1.0, std::min(1.0, in.channels[c][n]));
             if (bitDepth == 16) {
                 int x = static_cast<int>(std::lround(v * 32767.0));
                 x = std::max(-32768, std::min(32767, x));

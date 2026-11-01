@@ -7,6 +7,34 @@
 
 namespace pps {
 
+// Nearest-peak lookup. peaks[0..count) must be strictly ascending (they are: built by an ascending bin scan).
+// left[b] = index of the largest peak <= b, right[b] = index of the smallest peak >= b (-1 if none).
+// O(numBins + count) to build, O(1) per query. nearestPeakIdx() returns EXACTLY what the former linear
+// scan returned: the first index (lowest bin) among equal minimal distances; ties go to the lower peak.
+static inline void buildPeakLookup(const std::size_t* peaks, std::size_t count, std::size_t numBins,
+                                   std::vector<int>& left, std::vector<int>& right) {
+    assert(left.size() == numBins && right.size() == numBins);   // sized in resize(): no allocation in the audio path
+    int li = -1;
+    std::size_t next = 0;
+    for (std::size_t b = 0; b < numBins; ++b) {
+        while (next < count && peaks[next] <= b) { li = static_cast<int>(next); ++next; }
+        left[b] = li;
+        right[b] = (li >= 0 && peaks[li] == b) ? li : (next < count ? static_cast<int>(next) : -1);
+    }
+}
+
+static inline std::size_t nearestPeakIdx(const std::size_t* peaks, std::size_t numBins,
+                                         const std::vector<int>& left, const std::vector<int>& right, double x) {
+    const std::size_t b = static_cast<std::size_t>(x);                       // floor (x >= 0)
+    const std::size_t cb = (static_cast<double>(b) == x) ? b : std::min(b + 1, numBins - 1);
+    const int L = left[b], R = right[cb];
+    if (L < 0) return static_cast<std::size_t>(R);
+    if (R < 0 || R == L) return static_cast<std::size_t>(L);
+    const double dL = std::fabs(x - static_cast<double>(peaks[L]));
+    const double dR = std::fabs(x - static_cast<double>(peaks[R]));
+    return static_cast<std::size_t>(dR < dL ? R : L);                          // tie -> lower peak (as the linear scan)
+}
+
 void propagateFrame(const double* anaMag, const double* anaPhase,
                     const double* trueFreq, double* outMag, double* outPhase,
                     const double* guard, std::size_t numBins, std::size_t fftSize,
@@ -150,6 +178,7 @@ void propagateFrame(const double* anaMag, const double* anaPhase,
                 state.peaks[state.peakCount++] = k;
         }
         if (state.peakCount > 0) {
+            buildPeakLookup(state.peaks.data(), state.peakCount, numBins, state.pkLeft, state.pkRight);
             // 2) Temporally track the nearest current peak instead of making
             // a memoryless nearest-peak decision. A partial with vibrato can
             // move across one or more FFT bins; switching guides merely because
@@ -166,27 +195,15 @@ void propagateFrame(const double* anaMag, const double* anaPhase,
                 const double j = static_cast<double>(k) * invFactor;
                 if (j > lastBin) continue;
 
-                std::size_t best = state.peaks[0];
+                std::size_t best = state.peaks[nearestPeakIdx(state.peaks.data(), numBins, state.pkLeft, state.pkRight, j)];
                 double bestD = std::fabs(j - static_cast<double>(best));
-                for (std::size_t p = 1; p < state.peakCount; ++p) {
-                    const double d = std::fabs(j - static_cast<double>(state.peaks[p]));
-                    if (d < bestD) { bestD = d; best = state.peaks[p]; }
-                }
 
                 std::size_t guide = best;
                 const int previous = state.guidePeak[k];
                 if (previous >= 0 && previous < static_cast<int>(numBins)) {
-                    std::size_t tracked = state.peaks[0];
-                    double trackedMove = std::fabs(static_cast<double>(tracked) -
-                                                   static_cast<double>(previous));
-                    for (std::size_t p = 1; p < state.peakCount; ++p) {
-                        const double move = std::fabs(static_cast<double>(state.peaks[p]) -
-                                                      static_cast<double>(previous));
-                        if (move < trackedMove) {
-                            trackedMove = move;
-                            tracked = state.peaks[p];
-                        }
-                    }
+                    std::size_t tracked = state.peaks[nearestPeakIdx(state.peaks.data(), numBins, state.pkLeft, state.pkRight,
+                                                                     static_cast<double>(previous))];
+                    double trackedMove = std::fabs(static_cast<double>(tracked) - static_cast<double>(previous));
 
                     const double trackedD =
                         std::fabs(j - static_cast<double>(tracked));
@@ -320,6 +337,7 @@ void updateSharedRotation(const double* magRef, const double* trueRef,
         }
         if (magRef[k] >= 2.0 * vmin && st.peakCount < st.peaks.size()) st.peaks[st.peakCount++] = k;
     }
+    if (st.peakCount > 0) buildPeakLookup(st.peaks.data(), st.peakCount, numBins, st.pkLeft, st.pkRight);
     constexpr double kTrackMaxBins = 2.0, kSwitchMarginBins = 0.75, kKeepMinMagRatio = 0.5;
     for (std::size_t k = 0; k < numBins; ++k) {
         const double j = static_cast<double>(k) * invFactor;
@@ -347,21 +365,13 @@ void updateSharedRotation(const double* magRef, const double* trueRef,
             st.rotNew[k] = st.rot[k] + step * hd; st.rateNew[k] = now; st.rateValidNew[k] = 1;
             continue;
         }
-        std::size_t best = st.peaks[0];
+        std::size_t best = st.peaks[nearestPeakIdx(st.peaks.data(), numBins, st.pkLeft, st.pkRight, j)];
         double bestD = std::fabs(j - static_cast<double>(best));
-        for (std::size_t p = 1; p < st.peakCount; ++p) {
-            const double d = std::fabs(j - static_cast<double>(st.peaks[p]));
-            if (d < bestD) { bestD = d; best = st.peaks[p]; }
-        }
         std::size_t g = best;
         const int previous = st.guide[k];
         if (previous >= 0 && previous < static_cast<int>(numBins)) {
-            std::size_t tracked = st.peaks[0];
+            std::size_t tracked = st.peaks[nearestPeakIdx(st.peaks.data(), numBins, st.pkLeft, st.pkRight, static_cast<double>(previous))];
             double trackedMove = std::fabs(static_cast<double>(tracked) - static_cast<double>(previous));
-            for (std::size_t p = 1; p < st.peakCount; ++p) {
-                const double mv = std::fabs(static_cast<double>(st.peaks[p]) - static_cast<double>(previous));
-                if (mv < trackedMove) { trackedMove = mv; tracked = st.peaks[p]; }
-            }
             const double trackedD = std::fabs(j - static_cast<double>(tracked));
             if (trackedMove <= kTrackMaxBins && trackedD <= bestD + kSwitchMarginBins &&
                 magRef[tracked] >= kKeepMinMagRatio * magRef[best]) g = tracked;
