@@ -1,3 +1,47 @@
+# CHANGES — desempenho: tabela de pico mais próximo e `wrapPi` em O(1)
+
+Base: `618fbd0`. Nenhuma mudança de algoritmo de áudio; só custo de execução.
+
+## Perfil que motivou (gprof, v4, 12 s estéreo a 192 kHz)
+`updateSharedRotation` 55,5% do tempo, `estimateTrueFrequencies` 33,0%, FFT inteira ~4,6%.
+O gargalo não era a FFT.
+
+## O que mudou
+1. **Tabela "pico mais próximo"** (`phase_processor.{h,cpp}`): para cada bin, o motor varria
+   linearmente todos os picos do quadro (duas vezes) — custo O(bins × picos). Agora uma tabela
+   esquerda/direita montada em O(bins + picos) responde em O(1). Mesmo desempate (menor índice).
+   **Saída idêntica bit a bit**: base 4/4 trechos; v4 7/7 (música a 192 kHz, ruído e as variantes
+   `--shared-rotation off`, `--phaselock off`, `--transient off`, `--quality efficient`).
+   As tabelas são dimensionadas em `resize()`; `tools/python/check_realtime_safety.py`: PASS.
+2. **`wrapPi` em O(1)** (`spectral_processor.cpp`, só em `estimateTrueFrequencies`): o argumento
+   chega a ~1,3e4 rad (`omega = 2π·hop·k/N`), e o laço `while` subtraía 2π até ~2000 vezes por bin
+   por quadro. **Não é bit a bit** (o laço acumulava ~1e-11 rad de erro de arredondamento):
+   diferença de saída entre −170 e −198 dB re o sinal (máx. 3e-8, ~1 ulp de float32).
+3. **`tools/cpp/wav_io.cpp`**: o escritor WAV float32 não corta mais em ±1,0 (picos brutos preservados;
+   PCM inteiro continua cortando). Antes, o arquivo gravado era cortado mesmo em float.
+
+## Números medidos (Linux, GCC 13, `-O2`, sandbox de 1 núcleo)
+| trecho | base | + tabela | + `wrapPi` |
+|---|---|---|---|
+| música, 12 s, 192 kHz, padrão | 31,10 s (0,39× tempo real) | 13,42 s | **7,57 s (1,59× tempo real)** |
+| música, 5 s, 192 kHz, padrão | 13,21 s | 5,70 s | 3,15 s |
+| música, 5 s, `--shared-rotation off` | 23,26 s | 5,83 s | 3,30 s |
+| ruído, 20 s, 48 kHz, `--shared-rotation off` | 8,95 s | 3,84 s | 2,99 s |
+
+`ctest` 3/3 e saída dos gates idêntica à anterior (base: 16 linhas; v4: 17 linhas); `ctest` do v4
+caiu de 87,8 s para 51,8 s só com a tabela.
+
+## Limitações / não verificado
+- Medido só com GCC no Linux (1 núcleo); **MSVC e Audacity não verificados**. O tempo é do sandbox,
+  não da sua máquina.
+- Só 192 kHz (música) e 48 kHz (ruído); 44,1 kHz não medido em velocidade.
+- O gprof só amostra código do executável (o tempo em `libm` não aparece) e o `-O2` embaralha a atribuição.
+- Sobra custo em `mapSpectrum`, na FFT de dupla precisão complexa e em `detectAttackBins`. Para referência,
+  o Signalsmith Stretch roda a 13,9× tempo real no mesmo sandbox (medido); o PPS continua mais lento.
+- Pico bruto (+0,5 a +2,8 dB acima do original) e perda de nível (−0,41 dB em ruído) **não mudaram**.
+
+---
+
 # CHANGES — modelo de fase com rotação compartilhada (v2)
 
 Base: `c1f2cbf` (que já trazia o protótipo sem `getenv`, nunca compilado/testado).
