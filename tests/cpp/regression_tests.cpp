@@ -24,6 +24,8 @@
 //   E  1 kHz tone burst, 440->444, 16 alignments vs the hop grid: median 10-90%
 //      rise ratio <= 3 and >= 6/16 alignments inside [0.9, 1.1] (see gateE for
 //      why this replaces a single-alignment [0.9, 1.1] gate)
+//   F  click energy preserved in impulsive frames, 4 modes (192/48 kHz, High/Efficient):
+//      out/in >= -1.0 dB with the attack protection (off: ~-3 dB, control must show it)
 // plus contract tests (defaults, no environment control, block-size
 // invariance, reset(), twist sign locked, phaseLock honoured, legacy path).
 #include <algorithm>
@@ -166,7 +168,7 @@ struct Rendered {
 // default, i.e. what src/plugin/processor.cpp uses.
 Rendered render(const Multi& in, double sr, double factor, bool legacy,
                 bool phaseLock = true, int block = 512,
-                pps::QualityMode q = pps::QualityMode::HighPrecision) {
+                pps::QualityMode q = pps::QualityMode::HighPrecision, double tonalRise = -1.0) {
     Rendered r;
     pps::PitchEngine eng;
     pps::EngineConfig cfg;
@@ -176,6 +178,7 @@ Rendered render(const Multi& in, double sr, double factor, bool legacy,
     cfg.quality = q;
     cfg.phaseLock = phaseLock;
     if (legacy) cfg.sharedRotation = false;
+    if (tonalRise >= 0.0) cfg.tonalAttackRise = tonalRise;
     if (!eng.configure(cfg)) return r;
     r.latency = eng.latencySamples();
     const std::size_t n = in[0].size();
@@ -491,6 +494,113 @@ Gate gateE(bool legacy, std::uint64_t) {
     return g;
 }
 
+// ---------------------------------------------------------------- gate G ----
+// Tonal attacks ABOVE the attack detector's 1.5 kHz floor. Gate E's 1 kHz burst is below that floor, so it
+// cannot see them. The engine used to protect every prominent spectral peak from the forced attack anchoring,
+// which also protected the START of a tonal note: such attacks were smeared (3 kHz burst: rise 5.4x, 6 kHz: 8.1x,
+// measured with a noise floor). EngineConfig::tonalAttackRise > 0 stops protecting peaks that ROSE between frames.
+// Same 16 alignments as gate E; ratio = output 10-90% rise / input rise. Criteria (fixed before the first run):
+//   3 kHz: median <= 1.5 and >= 12/16 alignments inside [0.9, 1.1];   6 kHz: median <= 1.5 and >= 8/16.
+// The control with the feature OFF (tonalAttackRise = 0) must FAIL these criteria, so the gate cannot pass vacuously.
+struct BurstStats { double median; int inside; double worst; };
+BurstStats toneBurstStats(double f0, bool legacy, double tonalRise) {
+    constexpr int kAlign = 16;
+    const std::size_t n = 1u << 17;
+    const std::size_t base = 40960, len = 28800;
+    std::vector<double> ratios;
+    int inside = 0;
+    for (int k = 0; k < kAlign; ++k) {
+        const std::size_t b0 = base + 256u * static_cast<std::size_t>(k);
+        Signal x(n, 0.0);
+        for (std::size_t i = 0; i < len; ++i) {
+            const double tt = static_cast<double>(i) / kSr;
+            const double att = std::min(tt / 0.002, 1.0) * std::exp(-tt / 0.05);
+            x[b0 + i] = 0.3 * att * std::sin(2.0 * kPi * f0 * tt);
+        }
+        Rendered r = render({x}, kSr, kShift, legacy, true, 512, pps::QualityMode::HighPrecision, tonalRise);
+        const double ratio = riseSamples(r.out[0], kLat, b0) / riseSamples(x, 0, b0);
+        ratios.push_back(ratio);
+        if (ratio >= 0.9 && ratio <= 1.1) ++inside;
+    }
+    std::sort(ratios.begin(), ratios.end());
+    return {0.5 * (ratios[kAlign / 2 - 1] + ratios[kAlign / 2]), inside, ratios.back()};
+}
+Gate gateG(bool legacy, std::uint64_t) {
+    const BurstStats on3 = toneBurstStats(3000.0, legacy, -1.0), on6 = toneBurstStats(6000.0, legacy, -1.0);
+    const bool ok3 = on3.median <= 1.5 && on3.inside >= 12, ok6 = on6.median <= 1.5 && on6.inside >= 8;
+    BurstStats off3{0, 0, 0}, off6{0, 0, 0};
+    bool offFails = true;
+    if (!legacy) {
+        off3 = toneBurstStats(3000.0, false, 0.0);
+        off6 = toneBurstStats(6000.0, false, 0.0);
+        offFails = !((off3.median <= 1.5 && off3.inside >= 12) && (off6.median <= 1.5 && off6.inside >= 8));
+    }
+    Gate g;
+    g.pass = ok3 && ok6 && offFails;
+    std::snprintf(g_buf, sizeof(g_buf),
+                  "(3 kHz: median %.2f [<=1.5], %d/16 inside [>=12], worst %.2f | 6 kHz: median %.2f [<=1.5], %d/16 [>=8], worst %.2f | control OFF: 3 kHz median %.2f %d/16, 6 kHz median %.2f %d/16, must fail: %s)",
+                  on3.median, on3.inside, on3.worst, on6.median, on6.inside, on6.worst, off3.median, off3.inside, off6.median, off6.inside, offFails ? "yes" : "NO");
+    g.detail = g_buf;
+    return g;
+}
+
+// ---------------------------------------------------------------- gate F ----
+// Impulsive frames (EngineConfig::transientAnchor). Each of the 3-4 overlapping frames that
+// contain a click dilates the spectrum around ITS OWN centre, so the copies land
+// (f-1)*hop samples apart and add as separate impulses: the click energy drops ~3 dB (the
+// "-3.03 dB" structural limitation). With the attack protection the copies are aligned.
+// Measured, click energy out/in in dB, protection OFF -> ON:
+//   192k High -3.17 -> -0.43   192k Eff -3.14 -> -0.40   48k High -3.27 -> -0.42   48k Eff -2.93 -> -0.38
+// The "off" control must still show the loss, so the gate cannot pass vacuously.
+// NOTE: a synthetic hi-hat over a tonal bed did NOT show a pre-echo benefit with this
+// algorithm (while real music did, see CHANGES.md), so pre-echo itself is not gated here.
+double clickEnergyDb(double sr, pps::QualityMode q, bool protect, bool legacy) {
+    const std::size_t n = (sr > 100000.0) ? (1u << 17) : (1u << 15);
+    pps::EngineConfig cfg;
+    cfg.sampleRate = sr; cfg.numChannels = 1; cfg.factor = kShift; cfg.quality = q;
+    cfg.transientAnchor = protect;
+    if (legacy) cfg.sharedRotation = false;
+    pps::PitchEngine e;
+    e.configure(cfg);
+    Signal x(n, 0.0), y(n, 0.0);
+    x[n / 3] = 0.5;
+    const double* ip[1];
+    double* op[1];
+    for (std::size_t o = 0; o < n; o += 512) {
+        ip[0] = x.data() + o; op[0] = y.data() + o;
+        e.process(ip, op, static_cast<int>(std::min<std::size_t>(512, n - o)));
+    }
+    double en = 0.0;
+    for (double v : y) en += v * v;
+    return 10.0 * std::log10(en / 0.25 + 1e-30);
+}
+
+Gate gateF(bool legacy, std::uint64_t) {
+    struct M { double sr; pps::QualityMode q; const char* name; };
+    const M modes[4] = {{192000.0, pps::QualityMode::HighPrecision, "192k-High"},
+                        {192000.0, pps::QualityMode::Efficient, "192k-Eff"},
+                        {48000.0, pps::QualityMode::HighPrecision, "48k-High"},
+                        {48000.0, pps::QualityMode::Efficient, "48k-Eff"}};
+    double worstOn = 1e9, bestOff = -1e9;
+    std::string per;
+    for (const auto& m : modes) {
+        const double on = clickEnergyDb(m.sr, m.q, true, legacy);
+        const double off = clickEnergyDb(m.sr, m.q, false, legacy);
+        worstOn = std::min(worstOn, on);
+        bestOff = std::max(bestOff, off);
+        char one[96];
+        std::snprintf(one, sizeof(one), "%s%s %+.2f/%+.2f", per.empty() ? "" : "; ", m.name, off, on);
+        per += one;
+    }
+    Gate g;
+    g.pass = worstOn >= -1.0 && bestOff <= -2.0;
+    std::snprintf(g_buf, sizeof(g_buf),
+                  "(click energy out/in, dB, off/on per mode: %s; worst with protection %+.2f [>=-1.0], best control without %+.2f [<=-2.0])",
+                  per.c_str(), worstOn, bestOff);
+    g.detail = g_buf;
+    return g;
+}
+
 // ------------------------------------------------------ contract tests ----
 void setEnv(const char* k, const char* v) {
 #ifdef _WIN32
@@ -665,6 +775,8 @@ int main(int argc, char** argv) {
         {"C stereo tones IPD/ILD 440->444", gateC},
         {"D tone comb sigma(gain) 440->444", gateD},
         {"E 1 kHz tone-burst rise over 16 alignments, 440->444", gateE},
+        {"F click energy preserved (impulsive frames), 4 modes", gateF},
+        {"G tonal bursts 3 and 6 kHz rise over 16 alignments (tonal attacks above the 1.5 kHz floor)", gateG},
     };
 
     if (expectLegacyFails) {
