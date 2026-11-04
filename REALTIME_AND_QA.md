@@ -27,6 +27,11 @@ Legacy path (`sharedRotation = false`, kept only for A/B comparison in tests and
 `pps_render --shared-rotation off`; verified bit-identical to the previous engine
 on the 9 synthetic gate renders). The next two paragraphs describe this legacy path.
 
+Attack protection (`EngineConfig::transientAnchor`, default on; see PRE_ECHO_V3.md):
+bins flagged as an attack by a per-bin energy-rise detector, and every bin of an
+impulsive frame, leave the guide/own-rate rotation so the attack keeps its analysis-phase
+timing. `transientAnchor = false` is the previous behaviour.
+
 Peak-rate locking now has temporal guide tracking with hysteresis. In addition,
 instantaneous-frequency phase advance uses trapezoidal integration between
 adjacent analysis frames (except exact factor=1 passthrough), reducing frame-rate
@@ -54,8 +59,8 @@ attenuated instead of folded back into the band.
 ## Validation
 
 The local C++ suite (`ctest`) runs three tests: `dsp_tests` (34/34),
-`regression_tests` (14/14: five gates that lock the shared-rotation model plus
-contract tests) and `regression_tests_detect_legacy` (5/5: the same gates run on
+`regression_tests` (15/15: six gates that lock the shared-rotation model and the attack
+protection plus contract tests) and `regression_tests_detect_legacy` (6/6: the same gates run on
 the legacy engine must all fail, which proves they are not vacuous). All three
 were also run under AddressSanitizer and UndefinedBehaviorSanitizer with no
 reported memory or undefined-behaviour errors.

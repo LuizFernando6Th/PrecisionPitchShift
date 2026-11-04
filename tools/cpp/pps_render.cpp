@@ -5,6 +5,7 @@
 //   pps_render --in in.wav --out out.wav --source 440 --target 444
 //              [--quality high|efficient] [--autogain on|off] (default off; offline on is global two-pass)
 //              [--ceiling-db -1.0] [--block 512]
+//              [--transient on|off]       (default on = pre-echo protection; off = v2 behaviour)
 //              [--shared-rotation on|off] (default on = production phase model;
 //                                          off = legacy per-channel integrator,
 //                                          for A/B comparison only)
@@ -33,6 +34,9 @@ struct Args {
     double ceilingDb = -1.0;
     bool phaselock = true; // default ON (measured best); --phaselock off to compare
     bool sharedRotation = true; // production phase model; --shared-rotation off = legacy
+    bool transient = true;      // pre-echo protection; --transient off = v2 behaviour
+    double tonalRise = 1.55;    // --tonal-attack-rise X (0 = off: tonal peaks always protected, the previous behaviour)
+    double crest = -1.0;        // >=0 overrides EngineConfig::crestThreshold (diagnostics)
     int block = 512;
     int depth = 32;
     int fft = 0;
@@ -74,6 +78,14 @@ bool parse(int argc, char** argv, Args& a) {
             else if (v == "off" || v == "0" || v == "false") a.sharedRotation = false;
             else return false;
         }
+        else if (k == "--transient") {
+            if (!need(v)) return false;
+            if (v == "on" || v == "1" || v == "true") a.transient = true;
+            else if (v == "off" || v == "0" || v == "false") a.transient = false;
+            else return false;
+        }
+        else if (k == "--tonal-attack-rise") { if (!need(v)) return false; a.tonalRise = std::stod(v); }
+        else if (k == "--crest") { if (!need(v)) return false; a.crest = std::stod(v); }
         else if (k == "--block") { if (!need(v)) return false; a.block = std::stoi(v); }
         else if (k == "--depth") { if (!need(v)) return false; a.depth = std::stoi(v); }
         else if (k == "--fft") { if (!need(v)) return false; a.fft = std::stoi(v); }
@@ -104,7 +116,7 @@ int main(int argc, char** argv) {
                      "usage: pps_render --in in.wav --out out.wav --source X --target Y "
                      "[--quality high|efficient] [--autogain on|off] (default off; offline on is global two-pass) [--ceiling-db DB] "
                      "[--block N] [--depth 16|24|32] [--fft N] [--window hann|bh] "
-                     "[--phaselock on|off] [--shared-rotation on|off]\n"
+                     "[--phaselock on|off] [--shared-rotation on|off] [--transient on|off]\n"
                      "   or: pps_render --in in.wav --dump-bins k0,k1 --dump-frames N "
                      "--dump-out d.csv (analysis diagnostic)\n");
         return 2;
@@ -195,6 +207,9 @@ int main(int argc, char** argv) {
                                             : pps::QualityMode::HighPrecision;
     cfg.phaseLock = a.phaselock;
     cfg.sharedRotation = a.sharedRotation;
+    cfg.transientAnchor = a.transient;
+    cfg.tonalAttackRise = a.tonalRise;
+    if (a.crest >= 0.0) cfg.crestThreshold = a.crest;
     cfg.fftSizeOverride = a.fft > 0 ? static_cast<std::size_t>(a.fft) : 0;
     cfg.window = (a.window == "bh" || a.window == "blackmanharris")
                      ? pps::WindowType::BlackmanHarris
@@ -269,6 +284,18 @@ int main(int argc, char** argv) {
     for (int c = 0; c < af.numChannels; ++c)
         for (std::size_t i = 0; i < n; ++i)
             af.channels[c][i] = rendered[static_cast<std::size_t>(c)][T + i];
+    {   // The WAV writer clamps to +-1.0, so report the true (unclamped) peak here.
+        double pk[2] = {0.0, 0.0};
+        std::size_t over = 0;
+        for (int c = 0; c < af.numChannels; ++c)
+            for (std::size_t i = 0; i < n; ++i) {
+                const double v = std::fabs(af.channels[c][i]);
+                if (c < 2) pk[c] = std::max(pk[c], v);
+                if (v > 1.0) ++over;
+            }
+        std::printf("raw peak (before the WAV clamp): L %.5f (%+.3f dBFS)  R %.5f (%+.3f dBFS), samples > 1.0: %zu\n",
+                    pk[0], 20.0 * std::log10(pk[0] + 1e-30), pk[1], 20.0 * std::log10(pk[1] + 1e-30), over);
+    }
     if (!pps::wav::write(a.out, af, a.depth, err)) {
         std::fprintf(stderr, "write failed: %s\n", err.c_str());
         return 1;
@@ -277,6 +304,9 @@ int main(int argc, char** argv) {
                 "latency %zu, peak %.4f, gain %.4f\n",
                 a.source, a.target, cfg.factor, af.sampleRate, af.numChannels, n,
                 eng.latencySamples(), 0.0, appliedGain);
+    if (a.countTransients)
+        std::fprintf(stderr, "attack bins flagged: %lld / %lld (%.2f%%)\n", eng.dbgAttackBins(), eng.dbgAttackTotal(),
+                     100.0 * eng.dbgAttackBins() / (eng.dbgAttackTotal() ? eng.dbgAttackTotal() : 1));
     if (a.countTransients)
         std::fprintf(stderr,
                      "frames with anchored bins: %lld / %lld (%.1f%%); "

@@ -13,6 +13,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <algorithm>
 
@@ -137,6 +138,14 @@ struct SharedRotation {
     std::vector<int> guide;
     std::vector<double> prevMagRef;
     std::vector<char> anchored;
+    // Transient-aware path (see updateSharedRotation): bins inside the core of a prominent
+    // stationary partial (never force-anchored) and, per bin, the frames since its aligned
+    // run started (+1; 0 = not in a run).
+    std::vector<char> tonal;
+    std::vector<unsigned char> runPrev, runNew;
+    bool transientAware = false;
+    double tonalAttackRise = 1.55; // a tonal peak that rose by more than this factor vs the previous frame (+-1 bin) is an ATTACK, not a stationary
+                                       // partial, and is no longer protected from forced attack anchoring. 0 = off (peaks always protected: previous behaviour)
     std::vector<std::size_t> peaks;
     std::vector<int> pkLeft, pkRight; // scratch: nearest-peak lookup (see buildPeakLookup)
     std::size_t peakCount = 0;
@@ -148,7 +157,8 @@ struct SharedRotation {
         rate.assign(nb, 0.0); rateNew.assign(nb, 0.0);
         rateValid.assign(nb, 0); rateValidNew.assign(nb, 0);
         guide.assign(nb, -1); prevMagRef.assign(nb, 0.0);
-        anchored.assign(nb, 0); peaks.assign((nb + 1) / 2, 0);
+        anchored.assign(nb, 0); tonal.assign(nb, 0); runPrev.assign(nb, 0); runNew.assign(nb, 0);
+        peaks.assign((nb + 1) / 2, 0);
         pkLeft.assign(nb, -1); pkRight.assign(nb, -1);
         peakCount = 0; anchoredBins = 0; guideSwitches = 0; initialized = false;
     }
@@ -161,9 +171,24 @@ void mapSpectrum(const double* anaMag, const double* anaPhase, const double* gua
 // phaseLock: same meaning as EngineConfig::phaseLock. true = non-anchored bins
 // follow the rate/rotation of the nearest tracked analysis peak; false = each
 // bin integrates its own estimated rate (no peak guide).
+//
+// forceAnchor (nullable, per OUTPUT bin) + st.transientAware: pre-echo protection.
+// The rotation R[k] accumulates a delay of (f-1)*T that differs between regions, which
+// spreads a broadband attack in time (pre-echo). Bins flagged as attack are therefore
+// anchored every frame (R = 0) unless they belong to a prominent stationary partial, and
+// the ENGINE outputs the analysis spectrum itself for them (identity, no frequency
+// remapping: Bonada's "stretch factor 1 during the attack"). For f close to 1 the
+// remapping displacement of an attack is at most (f-1)*N/2 samples, so nothing audible
+// is lost, while every frame that contains the attack reconstructs it exactly.
+// Impulsive frames (crestFire) keep the old treatment, with one improvement: consecutive
+// impulsive frames share the time reference of the frame that anchored them (R advances
+// linearly in frequency, a pure delay of (f-1)*H per frame) so that the 3-4 overlapping
+// copies of a click add coherently (without it a click loses ~3 dB of energy); after
+// kMaxRun frames a new reference is taken, which bounds the displacement.
+// With st.transientAware == false the function behaves exactly as before.
 void updateSharedRotation(const double* magRef, const double* trueRef,
                           const double* outMagRef, std::size_t numBins,
                           double factor, int hop, bool crestFire, bool phaseLock,
-                          SharedRotation& st);
+                          const std::uint8_t* forceAnchor, SharedRotation& st);
 
 } // namespace pps

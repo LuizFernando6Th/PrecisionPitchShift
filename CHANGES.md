@@ -1,3 +1,54 @@
+# CHANGES — ataques tonais acima de 1,5 kHz (`tonalAttackRise`)
+
+Aplica-se sobre o candidato v4 (`pps_v4_candidate_vs_618fbd0.patch`) e os três commits de desempenho.
+
+## Problema
+O v4 protege da âncora forçada de ataque todo pico espectral que se destaca 4× da vizinhança
+(`kTonalRatio`), para não destruir a coerência de parciais estacionários. Isso também protegia o
+**início de uma nota tonal**, que é um ataque, e ele saía borrado.
+- Música (conjunto v1, 76 ataques): nos ataques que falham, a fração tonal da energia de 1,5–16 kHz
+  é 0,43 (mediana) contra 0,09 nos que passam (Spearman +0,30, p = 0,009). Não é o intervalo até o
+  ataque anterior (falha 20% com intervalo curto, 16% com longo).
+- Rajadas tonais com piso de ruído (3e-4): subida do ataque 5,4× (3 kHz) e 8,1× (6 kHz), pré-eco +38 e
+  +36 dB. O gate E (1 kHz) fica abaixo do piso de 1,5 kHz do detector e não via isso.
+
+## O que mudou
+- `EngineConfig::tonalAttackRise` (padrão **1,55**; **0 = desligado = comportamento anterior, bit a bit**).
+  Um pico tonal cuja magnitude subiu mais que esse fator em relação ao quadro anterior (máximo de ±1 bin)
+  é tratado como ataque e deixa de ser protegido. CLI: `--tonal-attack-rise X`.
+- Gate G (3 e 6 kHz, 16 alinhamentos), com controle desligado que precisa falhar.
+
+## Escolha de 1,55 (critério: fidelidade ao original; faixa de 211,5 s, 192 kHz)
+| fator | ΔRMS L/R (dB) | pico (dBFS) | ataques ≤ +1 dB: v1 / ≥12 dB / ≥9 dB | sust. 1,5–5 kHz L/R | sust. 5–16 kHz L/R | bandas ≤ 0,2 dB do ideal |
+|---|---|---|---|---|---|---|
+| v4 (0) | −0,376/−0,143 | +1,73 | 83% / 86% / 78% | −0,48/−0,75 | −0,21/−0,30 | 5/20 |
+| 2,0 | −0,400/−0,147 | +1,43 | 87% / 90% / 82% | −0,52/−0,77 | −0,26/−0,34 | 4/20 |
+| 1,7 | −0,417/−0,148 | +1,20 | 89% / 90% / 83% | −0,55/−0,79 | −0,30/−0,35 | 4/20 |
+| **1,55** | −0,429/−0,149 | **+0,90** | **92% / 93% / 84%** | −0,57/−0,80 | −0,33/−0,37 | 4/20 |
+| 1,4 | −0,450/−0,150 | +0,90 | 93% / 94% / 84% | −0,62/−0,81 | −0,37/−0,38 | 4/20 |
+1,55 domina 1,4 (mesmo ataque e pico, menos perda). De 1,7 para 1,55: +3 pontos de ataques e −0,3 dB de pico
+por 0,012 dB de nível. "Ideal" = original reamostrado por 110/111.
+
+Gate G (tom de 2 ms de subida, sem ruído de fundo): ligado, 3 kHz mediana 0,99 e 16/16 em [0,9; 1,1];
+6 kHz mediana 1,08 e **8/16** (exatamente o limite). Controle desligado: 3 kHz mediana 3,34 e 1/16; 6 kHz
+mediana 6,60 e 0/16. `ctest` 3/3; o `--expect-legacy-fails` também detecta o motor legacy no gate G.
+
+## Não mudou (ou dentro do ruído)
+Estéreo (Δρ −0,0075 → −0,0070; ILD máx. 0,27 dB, igual); afinação global (erro mediano −0,040 → −0,041 cent,
+ruído da medida ~0,025); clique −0,43 dB; gate E (1 kHz) mediana 1,69.
+
+## Limitações / não verificado
+- O nível sustentado piora um pouco: 5–16 kHz em L chega a −0,12 dB contra v4 (limite que eu havia fixado: 0,1 dB).
+  O mecanismo do custo não foi medido.
+- Ataques fracos (contraste 9–15 dB) ficam em ~84%; o resíduo ali não é tonal. Em 6 kHz o experimento com
+  ruído de fundo deu 10/16; o gate G passa com 8/16, sem folga.
+- O pico bruto segue +0,90 dBFS (original −1,09; original reamostrado −1,10).
+- A configuração sem nenhuma proteção tonal corrige as rajadas por inteiro, mas não terminou de ser medida em música.
+- Uma faixa de música, 76 ataques (erro-padrão ±3,4 pontos). Medida LSD tentada e descartada (piso ~5 dB, não discrimina).
+- **MSVC, Audacity e escuta não verificados.**
+
+---
+
 # CHANGES — desempenho: tabela de pico mais próximo e `wrapPi` em O(1)
 
 Base: `618fbd0`. Nenhuma mudança de algoritmo de áudio; só custo de execução.

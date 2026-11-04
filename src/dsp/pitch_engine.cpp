@@ -58,7 +58,13 @@ bool PitchEngine::configure(const EngineConfig& cfg) {
     // Phase model comes ONLY from the explicit configuration field
     // (default: shared rotation). No environment variables, no build switch.
     rotMode_ = cfg.sharedRotation;
-    shared_.resize(nb); magRef_.assign(nb,0.0); trueRef_.assign(nb,0.0); outMagRef_.assign(nb,0.0);
+    shared_.resize(nb);
+    shared_.transientAware = cfg.transientAnchor;
+    shared_.tonalAttackRise = cfg.tonalAttackRise;
+    forceMask_.assign(nb, 0);
+    fluxPs_.assign(nb, 0.0); fluxFloor_.assign(nb, 0.0); fluxCum_.assign(nb + 1, 0.0);
+    fluxRing_.assign(static_cast<std::size_t>(kFluxL) * nb, 0.0); fluxCount_ = 0; fluxPos_ = 0;
+    magRef_.assign(nb,0.0); trueRef_.assign(nb,0.0); outMagRef_.assign(nb,0.0);
     for (auto& ch : channels_) {
         const std::size_t fifoCapacity = fftSize_ + maxBlockSize_ + static_cast<std::size_t>(hop_) + 16;
         ch.inFifo.prepare(fifoCapacity);
@@ -82,8 +88,56 @@ bool PitchEngine::configure(const EngineConfig& cfg) {
     return true;
 }
 
+// Attack detector. A bin is flagged when its energy, smoothed over +-kFluxHalf bins, exceeds
+// the MINIMUM of the last kFluxL frames by more than kFluxDb. An attack raises the energy
+// exactly where it lives and keeps it raised for the ~4 frames in which it is inside the
+// analysis window; sustained content stays at its own floor and is never touched.
+// Flags are set on OUTPUT bins and shared by all channels (input: channel power sum).
+void PitchEngine::detectAttackBins(std::size_t nb) {
+    constexpr double kFluxDb = 3.0;      // rise over the floor that flags a bin
+    constexpr double kMinHz = 1500.0;    // lower bins are never touched. Measured: with a 150 Hz floor the
+                                         // unshifted skirt of a tonal onset beats against its shifted core
+                                         // (1 kHz tone burst, rise ratio 11.8x; with 1.5 kHz: 1.7x)
+    constexpr double kAbsRel = 1e-8;     // ignore bins 80 dB below the loudest
+    std::fill(forceMask_.begin(), forceMask_.end(), static_cast<std::uint8_t>(0));
+    fluxCum_[0] = 0.0;
+    for (std::size_t j = 0; j < nb; ++j) fluxCum_[j + 1] = fluxCum_[j] + magRef_[j] * magRef_[j];
+    double maxPs = 0.0;
+    for (std::size_t j = 0; j < nb; ++j) {
+        const std::size_t lo = (j > static_cast<std::size_t>(kFluxHalf)) ? j - kFluxHalf : 0;
+        const std::size_t hi = std::min(nb - 1, j + static_cast<std::size_t>(kFluxHalf));
+        fluxPs_[j] = (fluxCum_[hi + 1] - fluxCum_[lo]) / static_cast<double>(hi - lo + 1);
+        maxPs = std::max(maxPs, fluxPs_[j]);
+    }
+    if (fluxCount_ >= 2) {
+        const int L = std::min(fluxCount_, kFluxL);
+        for (std::size_t j = 0; j < nb; ++j) {
+            double fl = fluxRing_[static_cast<std::size_t>(((fluxPos_ - 1) % kFluxL + kFluxL) % kFluxL) * nb + j];
+            for (int t = 1; t < L; ++t) {
+                const std::size_t slot = static_cast<std::size_t>(((fluxPos_ - 1 - t) % kFluxL + kFluxL) % kFluxL);
+                fl = std::min(fl, fluxRing_[slot * nb + j]);
+            }
+            fluxFloor_[j] = fl;
+        }
+        const double thr = std::pow(10.0, kFluxDb / 10.0);
+        const double absMin = kAbsRel * maxPs;
+        const double binHz = cfg_.sampleRate / static_cast<double>(fftSize_);
+        const std::size_t minBin = static_cast<std::size_t>(kMinHz / binHz + 0.5);
+        for (std::size_t k = 0; k < nb; ++k) {
+            const std::size_t j = static_cast<std::size_t>(static_cast<double>(k) / factor_ + 0.5);
+            if (j >= nb || j < minBin) continue;
+            ++dbgAttackTotal_;
+            if (fluxPs_[j] > absMin && fluxPs_[j] > thr * fluxFloor_[j]) { forceMask_[k] = 1; ++dbgAttackBins_; }
+        }
+    }
+    std::copy(fluxPs_.begin(), fluxPs_.end(), fluxRing_.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(fluxPos_) * nb));
+    fluxPos_ = (fluxPos_ + 1) % kFluxL;
+    ++fluxCount_;
+}
+
 void PitchEngine::reset() {
     shared_.reset();
+    fluxCount_ = 0; fluxPos_ = 0;
     consumed_ = 0;
     drained_ = 0;
     for (auto& ch : channels_) {
@@ -162,12 +216,16 @@ void PitchEngine::processBlock(const double* const* in, double** out, int numSam
                 for (auto& ch : channels_) eo += ch.magS[j] * ch.magS[j];
                 outMagRef_[j] = std::sqrt(eo);
             }
+            if (cfg_.transientAnchor) detectAttackBins(nb);
             updateSharedRotation(magRef_.data(), trueRef_.data(), outMagRef_.data(), nb,
-                                 factor_, hop_, crestFire, cfg_.phaseLock, shared_);
+                                 factor_, hop_, crestFire, cfg_.phaseLock,
+                                 cfg_.transientAnchor ? forceMask_.data() : nullptr, shared_);
             for (auto& ch : channels_) {
                 for (std::size_t k = 0; k < nb; ++k) {
                     if (k == 0 || k == nb - 1)
                         ch.specS[k] = std::complex<double>(ch.magS[k], 0.0);
+                    else if (cfg_.transientAnchor && !crestFire && forceMask_[k] != 0 && !shared_.tonal[k])
+                        ch.specS[k] = std::polar(ch.magA[k], ch.phaA[k]);   // attack bin: identity (analysis spectrum, factor 1)
                     else
                         ch.specS[k] = std::polar(ch.magS[k], ch.phaS[k] + shared_.rot[k]);
                 }

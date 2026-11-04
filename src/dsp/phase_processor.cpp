@@ -312,7 +312,7 @@ void mapSpectrum(const double* anaMag, const double* anaPhase, const double* gua
 void updateSharedRotation(const double* magRef, const double* trueRef,
                           const double* outMagRef, std::size_t numBins,
                           double factor, int hop, bool crestFire, bool phaseLock,
-                          SharedRotation& st) {
+                          const std::uint8_t* forceAnchor, SharedRotation& st) {
     const double invFactor = 1.0 / factor;
     const double hd = static_cast<double>(hop);
     const double lastBin = static_cast<double>(numBins - 1);
@@ -338,11 +338,61 @@ void updateSharedRotation(const double* magRef, const double* trueRef,
         if (magRef[k] >= 2.0 * vmin && st.peakCount < st.peaks.size()) st.peaks[st.peakCount++] = k;
     }
     if (st.peakCount > 0) buildPeakLookup(st.peaks.data(), st.peakCount, numBins, st.pkLeft, st.pkRight);
+    // Tonal cores: forced (attack) anchoring must not touch bins of a prominent stationary
+    // partial, or its phase coherence is destroyed. A peak is tonal when it stands
+    // kTonalRatio above the median of its neighbourhood (+-16 bins without the +-3 core);
+    // noise maxima reach only ~2x.
+    constexpr double kTonalRatio = 4.0;
+    constexpr unsigned char kMaxRun = 2;   // aligned runs: impulsive (crestFire) frames only
+    const bool aware = st.transientAware && forceAnchor != nullptr;
+    if (aware) {
+        std::fill(st.tonal.begin(), st.tonal.end(), static_cast<char>(0));
+        for (std::size_t q = 0; q < st.peakCount; ++q) {
+            const std::size_t pk = st.peaks[q];
+            double buf[26];
+            int n = 0;
+            for (int d = -16; d <= 16; ++d) {
+                if (d >= -3 && d <= 3) continue;
+                const long long idx = static_cast<long long>(pk) + d;
+                if (idx < 0 || idx >= static_cast<long long>(numBins)) continue;
+                buf[n++] = magRef[static_cast<std::size_t>(idx)];
+            }
+            if (n < 8) continue;
+            std::nth_element(buf, buf + n / 2, buf + n);
+            if (magRef[pk] >= kTonalRatio * buf[n / 2]) {
+                if (st.tonalAttackRise > 0.0) {
+                    double pm = st.prevMagRef[pk];
+                    if (pk > 0) pm = std::max(pm, st.prevMagRef[pk - 1]);
+                    if (pk + 1 < numBins) pm = std::max(pm, st.prevMagRef[pk + 1]);
+                    if (magRef[pk] > st.tonalAttackRise * pm) continue;   // rising peak = tonal attack: not protected
+                }
+                const long long kc = static_cast<long long>(static_cast<double>(pk) * factor + 0.5);
+                for (long long o = kc - 2; o <= kc + 2; ++o)
+                    if (o >= 0 && o < static_cast<long long>(numBins)) st.tonal[static_cast<std::size_t>(o)] = 1;
+            }
+        }
+    }
     constexpr double kTrackMaxBins = 2.0, kSwitchMarginBins = 0.75, kKeepMinMagRatio = 0.5;
     for (std::size_t k = 0; k < numBins; ++k) {
         const double j = static_cast<double>(k) * invFactor;
         const bool inRange = (j <= lastBin);
-        bool anchor = !wasInit || crestFire;
+        bool anchor = !wasInit || (crestFire && !aware);
+        bool run = false;
+        st.runNew[k] = 0;
+        if (aware && !anchor) {
+            if (crestFire) {
+                // Impulsive frame: aligned run (see the header).
+                if (st.runPrev[k] > 0 && st.runPrev[k] <= kMaxRun) {
+                    run = true;
+                    st.runNew[k] = static_cast<unsigned char>(st.runPrev[k] + 1);
+                } else {
+                    anchor = true;
+                    st.runNew[k] = 1;
+                }
+            } else if (forceAnchor[k] != 0 && !st.tonal[k]) {
+                anchor = true;   // attack bin: the engine outputs the analysis spectrum itself (identity)
+            }
+        }
         if (!anchor && inRange && outMagRef[k] > absFloor) {
             const std::size_t j0 = static_cast<std::size_t>(j);
             std::size_t j1 = j0 + 1; if (j1 > numBins - 1) j1 = numBins - 1;
@@ -356,6 +406,14 @@ void updateSharedRotation(const double* magRef, const double* trueRef,
             st.rotNew[k] = 0.0;
             st.rateNew[k] = (factor - 1.0) * trueRef[std::min<std::size_t>(static_cast<std::size_t>(j + 0.5), numBins - 1)];
             st.rateValidNew[k] = 1;
+            continue;
+        }
+        if (run) {
+            // Aligned run (see the header): rotation LINEAR in frequency = a delay of (f-1)*H
+            // per frame, common to every frame of this bin's run.
+            const double om = 3.14159265358979323846 * j / lastBin; // centre frequency of analysis bin j
+            st.rotNew[k] = st.rot[k] + (factor - 1.0) * om * hd;
+            st.rateNew[k] = (factor - 1.0) * om; st.rateValidNew[k] = 1;
             continue;
         }
         if (st.peakCount == 0) {   // no trustworthy peak: own rate
@@ -388,6 +446,7 @@ void updateSharedRotation(const double* magRef, const double* trueRef,
     }
     st.rot.swap(st.rotNew); st.rate.swap(st.rateNew); st.rateValid.swap(st.rateValidNew);
     for (std::size_t k = 0; k < numBins; ++k) st.prevMagRef[k] = magRef[k];
+    st.runPrev.swap(st.runNew);
     st.initialized = true;
 }
 

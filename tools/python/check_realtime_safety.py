@@ -34,7 +34,7 @@ def body(text: str, signature: str) -> str:
 # Functions that run on the audio thread (the shared-rotation path is the
 # default engine path, so mapSpectrum/updateSharedRotation are covered too).
 realtime = {
-    "src/dsp/pitch_engine.cpp": ["void PitchEngine::processBlock"],
+    "src/dsp/pitch_engine.cpp": ["void PitchEngine::processBlock", "void PitchEngine::detectAttackBins"],
     "src/dsp/phase_processor.cpp": [
         "void propagateFrame",
         "void mapSpectrum",

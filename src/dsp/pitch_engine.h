@@ -23,6 +23,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "gain_control.h"
@@ -57,6 +58,15 @@ struct EngineConfig {
     //         (--shared-rotation off); never selected by environment
     //         variables or by preprocessor switches.
     bool sharedRotation = true;
+    // Pre-echo protection (shared-rotation path only; MUST stay after sharedRotation).
+    // true (default): bins above 1.5 kHz whose smoothed energy rises sharply above the
+    // floor of the last few frames (an attack) bypass the frequency remapping and the
+    // accumulated rotation (identity), so the attack keeps its original timing instead of
+    // being spread by the rotation; impulsive frames (clicks) keep their energy.
+    // false = v2 behaviour, bit-identical (kept for A/B comparison in tests and
+    // pps_render --transient off).
+    bool transientAnchor = true;
+    double tonalAttackRise = 1.55; // see SharedRotation::tonalAttackRise (0 = off). Chosen from measurements, see CHANGES.md
 };
 
 std::size_t suggestedFftSize(double sampleRate, QualityMode q);
@@ -84,6 +94,8 @@ public:
     long long dbgFrames() const { return dbgFrames_; }
     long long dbgTransient() const { return dbgTransient_; }
     long long dbgAnchoredBins() const { return dbgAnchoredBins_; }
+    long long dbgAttackBins() const { return dbgAttackBins_; }
+    long long dbgAttackTotal() const { return dbgAttackTotal_; }
     long long dbgTotalBins() const { return dbgTotalBins_; }
 
 private:
@@ -121,6 +133,14 @@ private:
     long long drained_ = 0;  // total output samples released
     // Diagnostics (CLI --count-transients): frames processed, frames with
     // any anchored bin, and total anchored bins (vs total bins processed).
+    // Attack detector (all scratch allocated in configure(), never in processBlock).
+    void detectAttackBins(std::size_t nb);
+    static constexpr int kFluxL = 5;      // frames in the floor memory
+    static constexpr int kFluxHalf = 24;  // smoothing half-width (bins)
+    std::vector<std::uint8_t> forceMask_; // per OUTPUT bin: 1 = attack
+    std::vector<double> fluxPs_, fluxRing_, fluxFloor_, fluxCum_;
+    int fluxCount_ = 0, fluxPos_ = 0;
+    long long dbgAttackBins_ = 0, dbgAttackTotal_ = 0;
     long long dbgFrames_ = 0;
     long long dbgTransient_ = 0;
     long long dbgAnchoredBins_ = 0;
