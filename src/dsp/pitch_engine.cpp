@@ -50,6 +50,18 @@ bool PitchEngine::configure(const EngineConfig& cfg) {
     olaGain_ = 1.0 / ((static_cast<double>(fftSize_) / static_cast<double>(hop_)) *
                        meanSquare(window_));
 
+    {
+        LevelConfig lc;
+        lc.compensate = cfg.levelComp && cfg.sharedRotation;
+        lc.measure = cfg.levelMeasure && cfg.sharedRotation;
+        lc.tauSec = cfg.levelCompTauSec;
+        lc.bandsPerOctave = cfg.levelCompBandsPerOctave;
+        lc.minHz = cfg.levelCompMinHz;
+        lc.maxGainDb = cfg.levelCompMaxGainDb;
+        lc.referenceInput = cfg.levelCompRefInput;
+        lc.fastTauSec = cfg.levelCompFastTauSec;
+        level_.configure(lc, fftSize_, sampleRate_, hop_, olaGain_, window_, cfg.numChannels, factor_);
+    }
     channels_.clear();
     channels_.resize(static_cast<std::size_t>(numChannels_));
     consumed_ = 0;
@@ -137,6 +149,7 @@ void PitchEngine::detectAttackBins(std::size_t nb) {
 
 void PitchEngine::reset() {
     shared_.reset();
+    level_.reset();
     fluxCount_ = 0; fluxPos_ = 0;
     consumed_ = 0;
     drained_ = 0;
@@ -153,11 +166,22 @@ void PitchEngine::setFactor(double factor) {
     factor_ = factor;
     cfg_.factor = factor;
     computeAliasGuard(guard_, fftSize_, factor_);
+    level_.setFactor(factor_);
     // Keep accumulated synthesis phase continuous across parameter changes.
     // The spectral map changes at the next frame, but there is no gratuitous
     // phase reset/zeroing of the oscillator state.
 
 }
+
+namespace {
+// Bins 0 (DC) and N/2 (Nyquist) of a real frame are real numbers WITH A SIGN. The spectral map hands
+// back magnitude and phase (0 or pi for these bins), so the signed value is m*cos(ph). Writing the
+// magnitude alone (the previous code) turned every negative coefficient positive, which adds a
+// net DC offset of about 1e-4 full scale on music and breaks the null at factor 1.
+inline std::complex<double> realEdgeBin(double mag, double phase) {
+    return std::complex<double>(mag * std::cos(phase), 0.0);
+}
+} // namespace
 
 void PitchEngine::processBlock(const double* const* in, double** out, int numSamples) {
     if (numSamples <= 0) return;
@@ -223,13 +247,16 @@ void PitchEngine::processBlock(const double* const* in, double** out, int numSam
             for (auto& ch : channels_) {
                 for (std::size_t k = 0; k < nb; ++k) {
                     if (k == 0 || k == nb - 1)
-                        ch.specS[k] = std::complex<double>(ch.magS[k], 0.0);
+                        ch.specS[k] = realEdgeBin(ch.magS[k], ch.phaS[k]);
                     else if (cfg_.transientAnchor && !crestFire && forceMask_[k] != 0 && !shared_.tonal[k])
                         ch.specS[k] = std::polar(ch.magA[k], ch.phaA[k]);   // attack bin: identity (analysis spectrum, factor 1)
                     else
                         ch.specS[k] = std::polar(ch.magS[k], ch.phaS[k] + shared_.rot[k]);
                 }
+                const int ci = static_cast<int>(&ch - channels_.data());
+                if (level_.active()) level_.beginFrame(ci, ch.specA.data(), ch.specS.data(), ch.windowed.data());
                 rifft(ch.specS.data(), ch.synthFrame.data(), fftSize_, ch.work);
+                if (level_.active()) level_.endFrame(ci, ch.ola.data(), ch.synthFrame.data());
                 for (std::size_t i = 0; i < fftSize_; ++i)
                     ch.ola[i] += ch.synthFrame[i] * window_[i] * olaGain_;
                 for (int i = 0; i < hop_; ++i)
@@ -271,7 +298,7 @@ void PitchEngine::processBlock(const double* const* in, double** out, int numSam
 
             for (std::size_t k = 0; k < nb; ++k) {
                 if (k == 0 || k == nb - 1)
-                    ch.specS[k] = std::complex<double>(ch.magS[k], 0.0);
+                    ch.specS[k] = realEdgeBin(ch.magS[k], ch.phaS[k]);
                 else
                     ch.specS[k] = std::polar(ch.magS[k], ch.phaS[k]);
             }

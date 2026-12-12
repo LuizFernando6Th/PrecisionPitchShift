@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -168,7 +169,8 @@ struct Rendered {
 // default, i.e. what src/plugin/processor.cpp uses.
 Rendered render(const Multi& in, double sr, double factor, bool legacy,
                 bool phaseLock = true, int block = 512,
-                pps::QualityMode q = pps::QualityMode::HighPrecision, double tonalRise = -1.0) {
+                pps::QualityMode q = pps::QualityMode::HighPrecision, double tonalRise = -1.0,
+                const std::function<void(pps::EngineConfig&)>& tweak = nullptr) {
     Rendered r;
     pps::PitchEngine eng;
     pps::EngineConfig cfg;
@@ -179,6 +181,7 @@ Rendered render(const Multi& in, double sr, double factor, bool legacy,
     cfg.phaseLock = phaseLock;
     if (legacy) cfg.sharedRotation = false;
     if (tonalRise >= 0.0) cfg.tonalAttackRise = tonalRise;
+    if (tweak) tweak(cfg);
     if (!eng.configure(cfg)) return r;
     r.latency = eng.latencySamples();
     const std::size_t n = in[0].size();
@@ -751,6 +754,68 @@ void contractTests(std::uint64_t seed) {
         const double hz = zc > 1 ? static_cast<double>(zc - 1) * sr / static_cast<double>(last - first) : 0.0;
         std::snprintf(g_buf, sizeof(g_buf), "(440->444: measured %.3f Hz)", hz);
         check(std::fabs(hz - 444.0) < 0.5, "legacy path (sharedRotation=false) still shifts pitch correctly", g_buf);
+    }
+    // 10) Edge bins (DC and Nyquist) keep their SIGN. The engine used to write |X| for bins 0 and N/2, which
+    //     turned every negative coefficient positive: a net DC of ~1e-4 full scale on music and a null of only
+    //     about -63 dB at factor 1 (gate A looks at 1-60 kHz only, so it could not see this).
+    {
+        Signal x = bandNoise(kN, seed * 10 + 9, 100.0, 20000.0, kSr);
+        scaleTo(x, 0.05);
+        // NEGATIVE DC offset and NEGATIVE Nyquist-rate component: the old |X| code was exact for positive
+        // coefficients, so a positive-signed test cannot see the bug.
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] += -0.03 + ((i & 1) ? 0.02 : -0.02);
+        Rendered r = render({x}, kSr, 1.0, false);
+        double se = 0.0, sx = 0.0;
+        for (std::size_t i = kI0; i < kI1; ++i) {
+            const double e = r.out[0][i + kLat] - x[i];
+            se += e * e; sx += x[i] * x[i];
+        }
+        const double nullDb = 10.0 * std::log10(std::max(se / sx, 1e-300));
+        std::snprintf(g_buf, sizeof(g_buf), "(null %.1f dB over the whole band, DC and Nyquist included [<=-120])", nullDb);
+        check(nullDb <= -120.0, "factor 1 with DC offset and Nyquist component: full-band null", g_buf);
+    }
+    {
+        Signal x = bandNoise(kN, seed * 10 + 10, 100.0, 20000.0, kSr);
+        scaleTo(x, 0.05);
+        for (auto& v : x) v -= 0.05;   // negative DC offset
+        Rendered r = render({x}, kSr, kShift, false);
+        double m = 0.0;
+        for (std::size_t i = kI0; i < kI1; ++i) m += r.out[0][i + kLat];
+        m /= static_cast<double>(kI1 - kI0);
+        std::snprintf(g_buf, sizeof(g_buf), "(input DC -0.0500, output mean %+.4f; the old code gave a positive value)", m);
+        check(m < 0.0, "a negative DC offset keeps its sign at 440->444", g_buf);
+    }
+    // 11) Level compensation (src/dsp/level_control.h). The overlap-add of an inconsistent spectrogram keeps only
+    //     part of its energy: ~0.45 dB lost on noise. The gain restores the band levels of the input.
+    {
+        auto interiorDb = [&](const Signal& x, const std::function<void(pps::EngineConfig&)>& tw, double factor, Signal* outCopy = nullptr) {
+            Rendered r = render({x}, kSr, factor, false, true, 512, pps::QualityMode::HighPrecision, -1.0, tw);
+            if (outCopy) *outCopy = r.out[0];
+            return toDb(rmsOf(r.out[0].data(), kI0 + kLat, kI1 + kLat) / rmsOf(x.data(), kI0, kI1));
+        };
+        Signal x = bandNoise(kN, seed * 10 + 11, 100.0, 60000.0, kSr);
+        scaleTo(x, 0.1);
+        const double offDb = interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = false; }, kShift);
+        const double onDb = interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = true; }, kShift);
+        std::snprintf(g_buf, sizeof(g_buf), "(without %.3f dB, with %.3f dB [|.|<=0.10, and without it must lose >= 0.3 dB])", offDb, onDb);
+        check(std::fabs(onDb) <= 0.10 && offDb <= -0.3, "noise 440->444: level compensation restores the level (|dRMS| <= 0.10 dB)", g_buf);
+
+        Signal ya, yb;
+        interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = false; }, kShift, &ya);
+        interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = false; c.levelMeasure = true; }, kShift, &yb);
+        double dmax = 0.0;
+        for (std::size_t i = 0; i < ya.size(); ++i) dmax = std::max(dmax, std::fabs(ya[i] - yb[i]));
+        std::snprintf(g_buf, sizeof(g_buf), "(max |diff| %.1e)", dmax);
+        check(dmax == 0.0, "measuring the retention does not touch the signal (bit-identical)", g_buf);
+
+        Signal xe = bandNoise(kN, seed * 10 + 12, 100.0, 60000.0, kSr);
+        for (std::size_t i = 0; i < xe.size(); ++i) xe[i] = xe[i] * 0.05 - 0.02 + ((i & 1) ? 0.01 : -0.01);
+        Rendered r1 = render({xe}, kSr, 1.0, false, true, 512, pps::QualityMode::HighPrecision, -1.0, [](pps::EngineConfig& c) { c.levelComp = true; });
+        double se = 0.0, sx = 0.0;
+        for (std::size_t i = kI0; i < kI1; ++i) { const double e = r1.out[0][i + kLat] - xe[i]; se += e * e; sx += xe[i] * xe[i]; }
+        const double nul = 10.0 * std::log10(std::max(se / sx, 1e-300));
+        std::snprintf(g_buf, sizeof(g_buf), "(null %.1f dB [<=-120])", nul);
+        check(nul <= -120.0, "factor 1 with level compensation on is still an exact identity", g_buf);
     }
 }
 

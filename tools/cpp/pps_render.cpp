@@ -36,6 +36,15 @@ struct Args {
     bool sharedRotation = true; // production phase model; --shared-rotation off = legacy
     bool transient = true;      // pre-echo protection; --transient off = v2 behaviour
     double tonalRise = 1.55;    // --tonal-attack-rise X (0 = off: tonal peaks always protected, the previous behaviour)
+    // level compensation (see src/dsp/level_control.h); the defaults are the engine's own
+    bool levelComp = pps::EngineConfig{}.levelComp;                // --level-comp on|off
+    double levelTau = pps::EngineConfig{}.levelCompTauSec;         // --level-tau SEC
+    int levelBands = pps::EngineConfig{}.levelCompBandsPerOctave;  // --level-bands PER_OCTAVE
+    bool levelRefInput = pps::EngineConfig{}.levelCompRefInput;    // --level-ref input|spectrum
+    double levelMinHz = pps::EngineConfig{}.levelCompMinHz;        // --level-min-hz HZ
+    double levelFastTau = pps::EngineConfig{}.levelCompFastTauSec; // --level-fast-tau SEC (0 = off)
+    double levelMaxDb = pps::EngineConfig{}.levelCompMaxGainDb;    // --level-max-db DB
+    std::string levelDiag;      // --level-diag FILE.json: retention statistics (also works with --level-comp off)
     double crest = -1.0;        // >=0 overrides EngineConfig::crestThreshold (diagnostics)
     int block = 512;
     int depth = 32;
@@ -85,6 +94,19 @@ bool parse(int argc, char** argv, Args& a) {
             else return false;
         }
         else if (k == "--tonal-attack-rise") { if (!need(v)) return false; a.tonalRise = std::stod(v); }
+        else if (k == "--level-comp") {
+            if (!need(v)) return false;
+            if (v == "on" || v == "1" || v == "true") a.levelComp = true;
+            else if (v == "off" || v == "0" || v == "false") a.levelComp = false;
+            else return false;
+        }
+        else if (k == "--level-ref") { if (!need(v)) return false; if (v == "input") a.levelRefInput = true; else if (v == "spectrum") a.levelRefInput = false; else return false; }
+        else if (k == "--level-tau") { if (!need(v)) return false; a.levelTau = std::stod(v); }
+        else if (k == "--level-min-hz") { if (!need(v)) return false; a.levelMinHz = std::stod(v); }
+        else if (k == "--level-fast-tau") { if (!need(v)) return false; a.levelFastTau = std::stod(v); }
+        else if (k == "--level-bands") { if (!need(v)) return false; a.levelBands = std::stoi(v); }
+        else if (k == "--level-max-db") { if (!need(v)) return false; a.levelMaxDb = std::stod(v); }
+        else if (k == "--level-diag") { if (!need(a.levelDiag)) return false; }
         else if (k == "--crest") { if (!need(v)) return false; a.crest = std::stod(v); }
         else if (k == "--block") { if (!need(v)) return false; a.block = std::stoi(v); }
         else if (k == "--depth") { if (!need(v)) return false; a.depth = std::stoi(v); }
@@ -209,6 +231,14 @@ int main(int argc, char** argv) {
     cfg.sharedRotation = a.sharedRotation;
     cfg.transientAnchor = a.transient;
     cfg.tonalAttackRise = a.tonalRise;
+    cfg.levelComp = a.levelComp;
+    cfg.levelCompTauSec = a.levelTau;
+    cfg.levelCompBandsPerOctave = a.levelBands;
+    cfg.levelCompFastTauSec = a.levelFastTau;
+    cfg.levelCompMinHz = a.levelMinHz;
+    cfg.levelCompMaxGainDb = a.levelMaxDb;
+    cfg.levelCompRefInput = a.levelRefInput;
+    cfg.levelMeasure = !a.levelDiag.empty();
     if (a.crest >= 0.0) cfg.crestThreshold = a.crest;
     cfg.fftSizeOverride = a.fft > 0 ? static_cast<std::size_t>(a.fft) : 0;
     cfg.window = (a.window == "bh" || a.window == "blackmanharris")
@@ -304,6 +334,31 @@ int main(int argc, char** argv) {
                 "latency %zu, peak %.4f, gain %.4f\n",
                 a.source, a.target, cfg.factor, af.sampleRate, af.numChannels, n,
                 eng.latencySamples(), 0.0, appliedGain);
+    if (!a.levelDiag.empty()) {
+        FILE* jf = std::fopen(a.levelDiag.c_str(), "w");
+        if (!jf) { std::fprintf(stderr, "cannot write %s\n", a.levelDiag.c_str()); return 1; }
+        const auto& lv = eng.levelControl();
+        const double binHz = af.sampleRate / static_cast<double>(eng.fftSize());
+        std::fprintf(jf, "{\"fft\": %zu, \"hop\": %d, \"olaGain\": %.17g, \"sampleRate\": %.0f, \"edges\": [", eng.fftSize(), eng.hopSize(), eng.olaGain(), af.sampleRate);
+        for (std::size_t b = 0; b <= lv.numBands(); ++b) std::fprintf(jf, "%s%zu", b ? "," : "", lv.bandEdge(b));
+        std::fprintf(jf, "], \"binHz\": %.17g, \"channels\": [", binHz);
+        auto arr = [&](const char* name, const std::vector<double>& v) {
+            std::fprintf(jf, "\"%s\": [", name);
+            for (std::size_t i = 0; i < v.size(); ++i) std::fprintf(jf, "%s%.17g", i ? "," : "", v[i]);
+            std::fprintf(jf, "]");
+        };
+        for (int c = 0; c < af.numChannels; ++c) {
+            const auto& t = lv.totals(c);
+            std::fprintf(jf, "%s{\"frames\": %lld, \"inEnergy\": %.17g, \"sPre\": %.17g, \"sPost\": %.17g, \"dE\": %.17g, \"ea\": %.17g, \"cross\": %.17g, \"dETime\": %.17g, \"maxRelErr\": %.17g, \"ea0\": %.17g, \"cross0\": %.17g, \"tgtIn\": %.17g, ",
+                         c ? "," : "", t.frames, t.inEnergy, t.sPre, t.sPost, t.dE, t.ea, t.cross, t.dETime, t.maxRelErr, t.ea0, t.cross0, t.tgtIn);
+            arr("bandDE", t.bandDE); std::fprintf(jf, ", "); arr("bandTarget", t.bandTarget); std::fprintf(jf, ", ");
+            arr("bandPre", t.bandPre); std::fprintf(jf, ", "); arr("bandIn", t.bandIn); std::fprintf(jf, ", "); arr("bandTgtIn", t.bandTgtIn); std::fprintf(jf, ", ");
+            std::vector<double> gdb; for (std::size_t b = 0; b < lv.numBands(); ++b) gdb.push_back(lv.bandGainDb(c, b));
+            arr("finalGainDb", gdb); std::fprintf(jf, "}");
+        }
+        std::fprintf(jf, "]}\n");
+        std::fclose(jf);
+    }
     if (a.countTransients)
         std::fprintf(stderr, "attack bins flagged: %lld / %lld (%.2f%%)\n", eng.dbgAttackBins(), eng.dbgAttackTotal(),
                      100.0 * eng.dbgAttackBins() / (eng.dbgAttackTotal() ? eng.dbgAttackTotal() : 1));

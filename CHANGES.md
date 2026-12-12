@@ -1,3 +1,93 @@
+# CHANGES — nível: medidor de retenção e compensação por banda (tarefa 2)
+
+**Desligado por padrão** (`EngineConfig::levelComp = false`, `pps_render --level-comp on` liga). Desligado, a saída é
+idêntica bit a bit à anterior (testado). Veja "Limitações" antes de ligar.
+
+## O que foi medido primeiro (motor `bec7594`+E8, GCC, 192 kHz, 440→444)
+- Instrumento validado: com f = 1, ε̄ = r̄ = 1,00000 e a contabilidade de energia em frequência fecha com o tempo
+  em 1,6e-14. O ΔRMS dos arquivos bate com a identidade P = Θ_d·ε̄ + Θ_c·r̄ em ≤ 0,002 dB (ruído, tons, música).
+- Ruído: perda de −0,48 dB, 94% dela é retenção do overlap-add (E_S/E_x = −0,03 dB), uniforme em frequência.
+  Tons estáveis: retenção ≈ 0 dB. Música: retenção entre +0,1 dB (grave tonal) e −0,7 dB (1,6–13 kHz), diferente por canal.
+- **O E2 estava incompleto:** em música o caminho de magnitude também mexe no nível (E_S/E_x = +0,18 dB no L em
+  12 s de música). Com `--transient off` cai para +0,04 dB: a proteção de ataque acrescenta energia em 1,6–6,4 kHz.
+- A fórmula antiga P = 0,375 + 0,625·ρ̄ não se sustenta: em sinal consistente o ρ̄ bruto é 0,489, e com deriva
+  acumulada ρ̄ = 0,967 convive com P = −1,48 dB (simulações em `pps_nivel_matematica.zip`).
+
+## O que mudou
+- `src/dsp/level_control.{h,cpp}`: por quadro e canal, a energia que o quadro soma ao buffer de OLA é medida em
+  frequência (Parseval) por banda, contra a energia de ENTRADA da banda movida de 1/f (o que o sinal ideal tem ali).
+  O ganho 1/√(retenção) vai no espectro de síntese antes da IFFT. Estimador em malha aberta (a retenção é medida
+  já sem o ganho): τ = 2 s por banda (1 banda/oitava acima de 200 Hz, uma abaixo) mais um ganho rápido de banda larga
+  (τ = 0,15 s, ±1,5 dB). Ganho ≤ 6 dB. Em f = 1 a compensação é ignorada (o nulo continua exato).
+- `EngineConfig::levelComp*`, opções `--level-comp/--level-tau/--level-bands/--level-min-hz/--level-fast-tau/
+  --level-ref/--level-max-db` e `--level-diag arq.json` (estatísticas de retenção, funciona também desligado).
+- Testes: ruído 440→444 (sem: −0,84 dB, com: 0,001 dB), medir não altera o sinal (bit a bit), f = 1 com
+  compensação ligada continua com nulo ≤ −120 dB.
+
+## Medido (faixa inteira, 440→444; critérios fixados antes)
+| | sem | com (`--level-comp on`) | critério |
+|---|---|---|---|
+| ΔRMS L / R | −0,429 / −0,149 | +0,027 / +0,040 | \|·\| ≤ 0,10 ✓ |
+| p95 do erro por bloco de 1 s, L / R | 0,700 / 0,339 | 0,147 / 0,132 | ≤ 0,15 ✓ (margem 0,003) |
+| bandas ≤ 0,2 dB do ideal (de 20) | 4 | 19 | ≥ 14 ✓ |
+| ILD, máx \|Δ\| por banda | 0,274 | 0,056 | ≤ 0,15 ✓ |
+| ataques ≤ +1 dB (conjunto v1) | 92% | 93% | ≥ 90% ✓ |
+| nível sustentado L, 1,5–5 / 5–16 kHz | −0,57 / −0,33 | −0,02 / +0,09 | — |
+| ρ (original 0,1931) | 0,1861 | 0,1896 | — |
+| **pico bruto L / R (dBFS)** | +0,897 / −0,466 | **+1,688 / −0,130** | piora ~+0,8 dB: tarefa 3 |
+| **tempo de render** (12 s, 192 kHz) | 6,90 s | **8,54 s (+24%)** | ≤ +10% ✗ |
+Caminho até aqui (mesma faixa): sem estágio rápido p95 0,233/0,168; τ_rápido 0,3 s: 0,157/0,136; 0,15 s: 0,147/0,132.
+
+## Limitações (medidas, não resolvidas)
+- Por isso está desligado: com ligado, o gate C (ILD de tons estéreo) falha (0,144 dB > 0,1, 4/236 janelas), o gate F
+  (cliques) falha (controle sem proteção perde só −1,35 dB, exige ≤ −2; com proteção +1,05 dB) e dois tons estáveis
+  sobem +0,88 dB. Suspeita [INFERÊNCIA]: bandas com pouca energia (pele de um tom, vazamento) dão estimativas ruins e o
+  ganho se espalha para as bandas vizinhas pela interpolação. Um limiar fixo de energia não separa isso do HF real da
+  música (frações 1e-6–1e-4 nos tons contra 3e-6–1e-5 na música).
+- Parâmetros escolhidos e avaliados na MESMA faixa (a única disponível): falta uma segunda música.
+- Custo de tempo +24% (duas FFTs extras por quadro e canal). Não medidos com música: 44,1/48 kHz e modo Eficiente.
+- MSVC, Audacity e escuta não verificados.
+
+---
+
+# CHANGES — DC e Nyquist com sinal (E8)
+
+## Problema
+Os bins 0 (DC) e N/2 (Nyquist) de um quadro real são números reais **com sinal**. O motor gravava só a
+magnitude (`std::complex(magS, 0)`), então todo coeficiente negativo virava positivo. Efeitos medidos:
+- DC acrescentado de 1,0e-4 / 7,5e-5 (escala cheia) na faixa de 211,5 s; o original tem 1,4e-6 / 1,0e-6.
+- Nulo em f = 1 de só −63 / −69 dB (12 s de música, 192 kHz) contra a meta de −120 dB. O gate A olha
+  apenas 1–60 kHz e não podia ver isso.
+- Sintético: um DC de −0,05 saía como +0,025 a +0,033 (sinal trocado).
+
+## O que mudou
+- `realEdgeBin(mag, fase)` = `mag·cos(fase)` nos bins 0 e N/2, nos dois caminhos (rotação compartilhada e
+  legacy). Nenhuma outra linha do DSP mudou.
+- Dois testes de contrato (`regression_tests`): nulo de banda cheia em f = 1 com DC e Nyquist **negativos**,
+  e DC negativo que mantém o sinal em 440→444. Verificados contra o código antigo: falham (−2,2 dB; saída
+  +0,025 para entrada −0,05) e passam no novo (−256,6 dB; −0,0415). Um primeiro teste com sinais positivos
+  passava também no código antigo (o bug só afeta coeficientes negativos) e foi corrigido antes de entrar.
+
+## Medido (GCC 13, Linux; faixa inteira 440→444; trecho de 12 s em f = 1)
+| | antes (`bec7594`) | depois |
+|---|---|---|
+| DC da saída L / R | +1,01e-4 / +7,55e-5 | −1,05e-6 / +8,8e-8 |
+| \|DC saída − DC original\| L / R (critério ≤ 1e-6) | 1,02e-4 / 7,45e-5 | 3,9e-7 / 9,2e-7 |
+| nulo em f = 1, L / R | −63,0 / −69,4 dB | −330 / −324 dB (saída = entrada em float32) |
+| ΔRMS, pico bruto, ρ, ataques ≤ +1 dB, sustentado | — | iguais ao anterior na precisão publicada |
+Diferença no tempo entre os dois motores: −61 / −64 dB do sinal, compatível com o DC removido mais o
+sub-grave abaixo de ~12 Hz.
+
+## Limitações
+- Um DC puro em f ≠ 1 não passa inteiro: −0,05 sai como −0,0415 (teste de contrato, ruído a 192 kHz) e
+  +0,05 como +0,033 (senoides a 48 kHz). O sinal está certo; a amplitude fica em ~0,67–0,83. Em música
+  (DC original ~1e-6) o erro fica abaixo de 1e-6. Mecanismo **não medido**; suspeita: `mapSpectrum` ignora
+  os bins espelhados de frequência negativa ao interpolar os primeiros bins.
+- Folga do DC no canal R: 9,2e-7 contra o limite de 1e-6.
+- MSVC, Audacity e escuta não verificados.
+
+---
+
 # CHANGES — ataques tonais acima de 1,5 kHz (`tonalAttackRise`)
 
 Aplica-se sobre o candidato v4 (`pps_v4_candidate_vs_618fbd0.patch`) e os três commits de desempenho.

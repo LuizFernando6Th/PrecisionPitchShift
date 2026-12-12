@@ -30,6 +30,7 @@
 #include "ring_buffer.h"
 #include "phase_processor.h"
 #include "spectral_processor.h"
+#include "level_control.h"
 
 namespace pps {
 
@@ -67,6 +68,17 @@ struct EngineConfig {
     // pps_render --transient off).
     bool transientAnchor = true;
     double tonalAttackRise = 1.55; // see SharedRotation::tonalAttackRise (0 = off). Chosen from measurements, see CHANGES.md
+    // Level compensation (shared-rotation path only; MUST stay after tonalAttackRise). See level_control.h.
+    // false = previous behaviour, bit-identical. OFF by default for now: see "Limitações" in CHANGES.md
+    // (stable tones and isolated clicks are not robust yet). The parameters are the measured ones.
+    bool levelComp = false;
+    double levelCompTauSec = 2.0;
+    int levelCompBandsPerOctave = 1;
+    double levelCompMinHz = 200.0;  // lower edge of the first band above DC; everything below is one band
+    double levelCompMaxGainDb = 6.0;
+    double levelCompFastTauSec = 0.15; // 0 = no fast broadband stage
+    bool levelCompRefInput = true; // gain target = energy of the ideal shifted signal (input) instead of the synthesis spectrum
+    bool levelMeasure = false; // collect the retention statistics (pps_render --level-diag) even without the gain
 };
 
 std::size_t suggestedFftSize(double sampleRate, QualityMode q);
@@ -82,6 +94,7 @@ public:
     std::size_t fftSize() const { return fftSize_; }
     std::size_t maxBlockSize() const { return maxBlockSize_; }
     int hopSize() const { return hop_; }
+    double olaGain() const { return olaGain_; }
     double sampleRate() const { return sampleRate_; }
     int numChannels() const { return numChannels_; }
     double factor() const { return factor_; }
@@ -127,6 +140,7 @@ private:
     std::vector<double> guard_;
     std::vector<Channel> channels_;
     SharedRotation shared_;
+    LevelControl level_;
     std::vector<double> magRef_, trueRef_, outMagRef_;
     bool rotMode_ = false;
     long long consumed_ = 0; // total input samples appended (all channels alike)
@@ -149,6 +163,7 @@ private:
     long long dbgGuideAssignments_ = 0;
 public:
     long long dbgGuideSwitches() const { return dbgGuideSwitches_; }
+    const LevelControl& levelControl() const { return level_; }
     long long dbgGuideAssignments() const { return dbgGuideAssignments_; }
 private:
 };

@@ -36,6 +36,7 @@ set(PPS_DSP_SOURCES
     src/dsp/spectral_processor.cpp
     src/dsp/alias_protection.cpp
     src/dsp/pitch_engine.cpp
+    src/dsp/level_control.cpp
     src/dsp/analysis.cpp
 )
 add_library(pps_dsp STATIC ${PPS_DSP_SOURCES})
