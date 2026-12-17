@@ -1,52 +1,57 @@
-# CHANGES — nível: medidor de retenção e compensação por banda (tarefa 2)
+# CHANGES — nível v2: referência consistente, bandas suaves, ligado por padrão
 
-**Desligado por padrão** (`EngineConfig::levelComp = false`, `pps_render --level-comp on` liga). Desligado, a saída é
-idêntica bit a bit à anterior (testado). Veja "Limitações" antes de ligar.
+`EngineConfig::levelComp = true`. `pps_render --level-comp off` volta ao comportamento anterior (bit a bit, testado).
 
-## O que foi medido primeiro (motor `bec7594`+E8, GCC, 192 kHz, 440→444)
-- Instrumento validado: com f = 1, ε̄ = r̄ = 1,00000 e a contabilidade de energia em frequência fecha com o tempo
-  em 1,6e-14. O ΔRMS dos arquivos bate com a identidade P = Θ_d·ε̄ + Θ_c·r̄ em ≤ 0,002 dB (ruído, tons, música).
-- Ruído: perda de −0,48 dB, 94% dela é retenção do overlap-add (E_S/E_x = −0,03 dB), uniforme em frequência.
-  Tons estáveis: retenção ≈ 0 dB. Música: retenção entre +0,1 dB (grave tonal) e −0,7 dB (1,6–13 kHz), diferente por canal.
-- **O E2 estava incompleto:** em música o caminho de magnitude também mexe no nível (E_S/E_x = +0,18 dB no L em
-  12 s de música). Com `--transient off` cai para +0,04 dB: a proteção de ataque acrescenta energia em 1,6–6,4 kHz.
-- A fórmula antiga P = 0,375 + 0,625·ρ̄ não se sustenta: em sinal consistente o ρ̄ bruto é 0,489, e com deriva
-  acumulada ρ̄ = 0,967 convive com P = −1,48 dB (simulações em `pps_nivel_matematica.zip`).
+## Mecanismo da perda de nível (medido com o instrumento `--level-diag`)
+- O overlap-add de um espectrograma sintetizado inconsistente retém só parte da energia: −0,48 dB em ruído (94% disso é
+  retenção), ≈ 0 em tons estáveis, e em música de +0,1 dB (grave tonal) a −0,7 dB (1,6–13 kHz), diferente por canal.
+- Em música o caminho de magnitude também mexe no nível (a proteção de ataque acrescenta energia em 1,6–6,4 kHz).
 
-## O que mudou
-- `src/dsp/level_control.{h,cpp}`: por quadro e canal, a energia que o quadro soma ao buffer de OLA é medida em
-  frequência (Parseval) por banda, contra a energia de ENTRADA da banda movida de 1/f (o que o sinal ideal tem ali).
-  O ganho 1/√(retenção) vai no espectro de síntese antes da IFFT. Estimador em malha aberta (a retenção é medida
-  já sem o ganho): τ = 2 s por banda (1 banda/oitava acima de 200 Hz, uma abaixo) mais um ganho rápido de banda larga
-  (τ = 0,15 s, ±1,5 dB). Ganho ≤ 6 dB. Em f = 1 a compensação é ignorada (o nulo continua exato).
-- `EngineConfig::levelComp*`, opções `--level-comp/--level-tau/--level-bands/--level-min-hz/--level-fast-tau/
-  --level-ref/--level-max-db` e `--level-diag arq.json` (estatísticas de retenção, funciona também desligado).
-- Testes: ruído 440→444 (sem: −0,84 dB, com: 0,001 dB), medir não altera o sinal (bit a bit), f = 1 com
-  compensação ligada continua com nulo ≤ −120 dB.
+## O que a v1 deixou (medido) e o que a v2 muda
+A v1 ligada falhava nos gates C e F, subia dois tons puros em +0,88 dB e, na 2ª música, deixava +0,6 a +0,8 dB acima de 32 kHz e
+ILD pior na banda mais alta. Causas e correções:
+1. **Referência.** g·E_in do quadro ignora ONDE na janela está a energia, e o incremento que um motor consistente soma ao buffer de
+   OLA depende disso (o 1º quarto da janela sobrepõe três quadros anteriores, o último nenhum). Início de evento lia como perda e
+   decaimento como ganho. Agora a referência é o incremento consistente dE0 = Σ c[i]·u[i]², c = g²(w² + 2·Σ_d w²[i+d·hop]),
+   calculado em frequência (c é suave: 6 bins bastam) e movido de 1/fator. Conferido contra o tempo: erro total ≤ 4e-4 na música,
+   pior quadro ≤ 4%. (Pular quadros de início de evento foi tentado e descartado: criava o viés oposto e subcompensava o HF.)
+2. **Bandas suaves:** pesos triangulares que somam 1, os mesmos para medir e para aplicar o ganho (uma linha espectral perto da
+   borda de uma banda dura era medida errado).
+3. **Mais bandas em HF:** 2 por oitava acima de 3,2 kHz (antes uma banda larga até o Nyquist).
+4. **Canais ligados acima de 12,8 kHz:** a perda ali é de ruído e não depende do canal; um só ganho para L e R.
+5. A confiança do estimador conta só quadros com sinal. 6. O espectro do quadro vem do kernel de Hann (½, −¼, −¼): uma FFT a menos.
 
-## Medido (faixa inteira, 440→444; critérios fixados antes)
-| | sem | com (`--level-comp on`) | critério |
+## Medido (critérios fixados antes; 440→444; GCC)
+1ª música, 192 kHz, 211 s:
+
+| | sem | v1 | **v2** | critério |
+|---|---|---|---|---|
+| ΔRMS L / R (dB) | −0,429 / −0,149 | +0,027 / +0,040 | **−0,000 / +0,002** | ≤ 0,10 ✓ |
+| p95 por bloco de 1 s, L / R | 0,700 / 0,339 | 0,147 / 0,132 | **0,116 / 0,063** | ≤ 0,15 ✓ |
+| bandas ≤ 0,2 dB do ideal (de 20) | 4 | 19 | **19** | ≥ 14 ✓ |
+| ILD máx por banda (dB) | 0,274 | 0,056 | **0,092** | ≤ 0,15 ✓ |
+| ataques ≤ +1 dB | 92% | 93% | **93%** | ≥ 90% ✓ |
+| pico bruto L / R (dBFS) | +0,897 / −0,466 | +1,688 / −0,130 | **+1,590 / −0,201** | tarefa 5 |
+2ª música, 96 kHz, 148 s, 24 bits (parâmetros NÃO reajustados para ela):
+
+| | alto: sem → v2 | eficiente: sem → v2 | critério |
 |---|---|---|---|
-| ΔRMS L / R | −0,429 / −0,149 | +0,027 / +0,040 | \|·\| ≤ 0,10 ✓ |
-| p95 do erro por bloco de 1 s, L / R | 0,700 / 0,339 | 0,147 / 0,132 | ≤ 0,15 ✓ (margem 0,003) |
-| bandas ≤ 0,2 dB do ideal (de 20) | 4 | 19 | ≥ 14 ✓ |
-| ILD, máx \|Δ\| por banda | 0,274 | 0,056 | ≤ 0,15 ✓ |
-| ataques ≤ +1 dB (conjunto v1) | 92% | 93% | ≥ 90% ✓ |
-| nível sustentado L, 1,5–5 / 5–16 kHz | −0,57 / −0,33 | −0,02 / +0,09 | — |
-| ρ (original 0,1931) | 0,1861 | 0,1896 | — |
-| **pico bruto L / R (dBFS)** | +0,897 / −0,466 | **+1,688 / −0,130** | piora ~+0,8 dB: tarefa 3 |
-| **tempo de render** (12 s, 192 kHz) | 6,90 s | **8,54 s (+24%)** | ≤ +10% ✗ |
-Caminho até aqui (mesma faixa): sem estágio rápido p95 0,233/0,168; τ_rápido 0,3 s: 0,157/0,136; 0,15 s: 0,147/0,132.
+| ΔRMS L / R | −0,319/−0,341 → **−0,002/+0,000** | −0,245/−0,268 → **+0,003/+0,005** | ≤ 0,10 ✓ |
+| p95 por bloco | 0,482/0,591 → **0,079/0,081** | 0,365/0,425 → **0,056/0,056** | ≤ 0,15 ✓ |
+| bandas ≤ 0,2 dB (de 14) | 2 → **13** | 4 → **12** | ≥ 70% ✓ |
+| pior desvio por banda (dB) | 1,080 → **0,476** | 1,067 → **0,384** | ≤ 0,4: alto ✗ |
+| ILD máx | 0,154 → **0,049** | 0,107 → **0,033** | ≤ 0,15 ✓ |
+| ataques ≤ +1 dB | 90% → **91%** | 83% → **83%** | sem piora ✓ |
+| pico bruto L / R | −0,30/−0,96 → **+0,10/−0,40** | −0,22/−1,02 → **+0,15/−0,50** | tarefa 5 |
+Testes: regression_tests 22/22 com a compensação ligada, gates C e F sem alteração; dois tons estáveis: +0,000 dB.
 
-## Limitações (medidas, não resolvidas)
-- Por isso está desligado: com ligado, o gate C (ILD de tons estéreo) falha (0,144 dB > 0,1, 4/236 janelas), o gate F
-  (cliques) falha (controle sem proteção perde só −1,35 dB, exige ≤ −2; com proteção +1,05 dB) e dois tons estáveis
-  sobem +0,88 dB. Suspeita [INFERÊNCIA]: bandas com pouca energia (pele de um tom, vazamento) dão estimativas ruins e o
-  ganho se espalha para as bandas vizinhas pela interpolação. Um limiar fixo de energia não separa isso do HF real da
-  música (frações 1e-6–1e-4 nos tons contra 3e-6–1e-5 na música).
-- Parâmetros escolhidos e avaliados na MESMA faixa (a única disponível): falta uma segunda música.
-- Custo de tempo +24% (duas FFTs extras por quadro e canal). Não medidos com música: 44,1/48 kHz e modo Eficiente.
-- MSVC, Audacity e escuta não verificados.
+## Limitações (medidas)
+- **Pico:** sobe com o ganho. 1ª música L +0,897 → +1,59 dBFS (original −1,09); na 2ª o L passa de 0 dBFS (+0,10 alto, +0,15
+  eficiente): corta ao exportar para PCM inteiro. É a tarefa 5.
+- Modo alto, banda 24–32 kHz: desvio −0,476 dB (limite que fixei: 0,4). Afinação no modo alto muda −0,026 cent contra desligado
+  (ordem do ruído da medida, σ 0,4 cent em ~20 janelas; o limite fixado era 0,01).
+- **Custo de tempo +13% (eficiente) a +21% (alto)** (mínimo de 3 repetições, 30 s a 96 kHz; medidas ruidosas).
+- Não medidos com música: 44,1/48 kHz. MSVC, Audacity e escuta não verificados.
 
 ---
 

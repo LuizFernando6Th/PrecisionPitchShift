@@ -40,7 +40,9 @@ struct Args {
     bool levelComp = pps::EngineConfig{}.levelComp;                // --level-comp on|off
     double levelTau = pps::EngineConfig{}.levelCompTauSec;         // --level-tau SEC
     int levelBands = pps::EngineConfig{}.levelCompBandsPerOctave;  // --level-bands PER_OCTAVE
-    bool levelRefInput = pps::EngineConfig{}.levelCompRefInput;    // --level-ref input|spectrum
+    int levelBandsHigh = pps::EngineConfig{}.levelCompBandsPerOctaveHigh; // --level-bands-high PER_OCTAVE
+    double levelSplitHz = pps::EngineConfig{}.levelCompSplitHz;    // --level-split-hz HZ
+    double levelLinkHz = pps::EngineConfig{}.levelCompLinkHz;      // --level-link-hz HZ (0 = off)
     double levelMinHz = pps::EngineConfig{}.levelCompMinHz;        // --level-min-hz HZ
     double levelFastTau = pps::EngineConfig{}.levelCompFastTauSec; // --level-fast-tau SEC (0 = off)
     double levelMaxDb = pps::EngineConfig{}.levelCompMaxGainDb;    // --level-max-db DB
@@ -100,7 +102,9 @@ bool parse(int argc, char** argv, Args& a) {
             else if (v == "off" || v == "0" || v == "false") a.levelComp = false;
             else return false;
         }
-        else if (k == "--level-ref") { if (!need(v)) return false; if (v == "input") a.levelRefInput = true; else if (v == "spectrum") a.levelRefInput = false; else return false; }
+        else if (k == "--level-bands-high") { if (!need(v)) return false; a.levelBandsHigh = std::stoi(v); }
+        else if (k == "--level-link-hz") { if (!need(v)) return false; a.levelLinkHz = std::stod(v); }
+        else if (k == "--level-split-hz") { if (!need(v)) return false; a.levelSplitHz = std::stod(v); }
         else if (k == "--level-tau") { if (!need(v)) return false; a.levelTau = std::stod(v); }
         else if (k == "--level-min-hz") { if (!need(v)) return false; a.levelMinHz = std::stod(v); }
         else if (k == "--level-fast-tau") { if (!need(v)) return false; a.levelFastTau = std::stod(v); }
@@ -237,7 +241,9 @@ int main(int argc, char** argv) {
     cfg.levelCompFastTauSec = a.levelFastTau;
     cfg.levelCompMinHz = a.levelMinHz;
     cfg.levelCompMaxGainDb = a.levelMaxDb;
-    cfg.levelCompRefInput = a.levelRefInput;
+    cfg.levelCompBandsPerOctaveHigh = a.levelBandsHigh;
+    cfg.levelCompSplitHz = a.levelSplitHz;
+    cfg.levelCompLinkHz = a.levelLinkHz;
     cfg.levelMeasure = !a.levelDiag.empty();
     if (a.crest >= 0.0) cfg.crestThreshold = a.crest;
     cfg.fftSizeOverride = a.fft > 0 ? static_cast<std::size_t>(a.fft) : 0;
@@ -339,8 +345,8 @@ int main(int argc, char** argv) {
         if (!jf) { std::fprintf(stderr, "cannot write %s\n", a.levelDiag.c_str()); return 1; }
         const auto& lv = eng.levelControl();
         const double binHz = af.sampleRate / static_cast<double>(eng.fftSize());
-        std::fprintf(jf, "{\"fft\": %zu, \"hop\": %d, \"olaGain\": %.17g, \"sampleRate\": %.0f, \"edges\": [", eng.fftSize(), eng.hopSize(), eng.olaGain(), af.sampleRate);
-        for (std::size_t b = 0; b <= lv.numBands(); ++b) std::fprintf(jf, "%s%zu", b ? "," : "", lv.bandEdge(b));
+        std::fprintf(jf, "{\"fft\": %zu, \"hop\": %d, \"olaGain\": %.17g, \"sampleRate\": %.0f, \"centreBins\": [", eng.fftSize(), eng.hopSize(), eng.olaGain(), af.sampleRate);
+        for (std::size_t b = 0; b < lv.numBands(); ++b) std::fprintf(jf, "%s%.1f", b ? "," : "", lv.bandCentreBin(b));
         std::fprintf(jf, "], \"binHz\": %.17g, \"channels\": [", binHz);
         auto arr = [&](const char* name, const std::vector<double>& v) {
             std::fprintf(jf, "\"%s\": [", name);
@@ -349,8 +355,8 @@ int main(int argc, char** argv) {
         };
         for (int c = 0; c < af.numChannels; ++c) {
             const auto& t = lv.totals(c);
-            std::fprintf(jf, "%s{\"frames\": %lld, \"inEnergy\": %.17g, \"sPre\": %.17g, \"sPost\": %.17g, \"dE\": %.17g, \"ea\": %.17g, \"cross\": %.17g, \"dETime\": %.17g, \"maxRelErr\": %.17g, \"ea0\": %.17g, \"cross0\": %.17g, \"tgtIn\": %.17g, ",
-                         c ? "," : "", t.frames, t.inEnergy, t.sPre, t.sPost, t.dE, t.ea, t.cross, t.dETime, t.maxRelErr, t.ea0, t.cross0, t.tgtIn);
+            std::fprintf(jf, "%s{\"frames\": %lld, \"inEnergy\": %.17g, \"sPre\": %.17g, \"sPost\": %.17g, \"dE\": %.17g, \"ea\": %.17g, \"cross\": %.17g, \"dETime\": %.17g, \"maxRelErr\": %.17g, \"ea0\": %.17g, \"cross0\": %.17g, \"tgtIn\": %.17g, \"shadowFreq\": %.17g, \"maxRelErrShadow\": %.17g, ",
+                         c ? "," : "", t.frames, t.inEnergy, t.sPre, t.sPost, t.dE, t.ea, t.cross, t.dETime, t.maxRelErr, t.ea0, t.cross0, t.tgtIn, t.shadowFreq, t.maxRelErrShadow);
             arr("bandDE", t.bandDE); std::fprintf(jf, ", "); arr("bandTarget", t.bandTarget); std::fprintf(jf, ", ");
             arr("bandPre", t.bandPre); std::fprintf(jf, ", "); arr("bandIn", t.bandIn); std::fprintf(jf, ", "); arr("bandTgtIn", t.bandTgtIn); std::fprintf(jf, ", ");
             std::vector<double> gdb; for (std::size_t b = 0; b < lv.numBands(); ++b) gdb.push_back(lv.bandGainDb(c, b));

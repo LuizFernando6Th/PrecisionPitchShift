@@ -58,7 +58,9 @@ bool PitchEngine::configure(const EngineConfig& cfg) {
         lc.bandsPerOctave = cfg.levelCompBandsPerOctave;
         lc.minHz = cfg.levelCompMinHz;
         lc.maxGainDb = cfg.levelCompMaxGainDb;
-        lc.referenceInput = cfg.levelCompRefInput;
+        lc.bandsPerOctaveHigh = cfg.levelCompBandsPerOctaveHigh;
+        lc.splitHz = cfg.levelCompSplitHz;
+        lc.linkHz = cfg.levelCompLinkHz;
         lc.fastTauSec = cfg.levelCompFastTauSec;
         level_.configure(lc, fftSize_, sampleRate_, hop_, olaGain_, window_, cfg.numChannels, factor_);
     }
@@ -256,7 +258,7 @@ void PitchEngine::processBlock(const double* const* in, double** out, int numSam
                 const int ci = static_cast<int>(&ch - channels_.data());
                 if (level_.active()) level_.beginFrame(ci, ch.specA.data(), ch.specS.data(), ch.windowed.data());
                 rifft(ch.specS.data(), ch.synthFrame.data(), fftSize_, ch.work);
-                if (level_.active()) level_.endFrame(ci, ch.ola.data(), ch.synthFrame.data());
+                if (level_.active()) level_.endFrame(ci, ch.specS.data(), ch.ola.data(), ch.synthFrame.data());
                 for (std::size_t i = 0; i < fftSize_; ++i)
                     ch.ola[i] += ch.synthFrame[i] * window_[i] * olaGain_;
                 for (int i = 0; i < hop_; ++i)

@@ -69,15 +69,16 @@ struct EngineConfig {
     bool transientAnchor = true;
     double tonalAttackRise = 1.55; // see SharedRotation::tonalAttackRise (0 = off). Chosen from measurements, see CHANGES.md
     // Level compensation (shared-rotation path only; MUST stay after tonalAttackRise). See level_control.h.
-    // false = previous behaviour, bit-identical. OFF by default for now: see "Limitações" in CHANGES.md
-    // (stable tones and isolated clicks are not robust yet). The parameters are the measured ones.
-    bool levelComp = false;
+    // false = previous behaviour, bit-identical. The parameters are the measured ones (CHANGES.md).
+    bool levelComp = true;
     double levelCompTauSec = 2.0;
     int levelCompBandsPerOctave = 1;
     double levelCompMinHz = 200.0;  // lower edge of the first band above DC; everything below is one band
+    int levelCompBandsPerOctaveHigh = 2; // above levelCompSplitHz
+    double levelCompSplitHz = 3200.0;
+    double levelCompLinkHz = 12800.0;    // bands above this share one estimate between the channels (0 = off)
     double levelCompMaxGainDb = 6.0;
     double levelCompFastTauSec = 0.15; // 0 = no fast broadband stage
-    bool levelCompRefInput = true; // gain target = energy of the ideal shifted signal (input) instead of the synthesis spectrum
     bool levelMeasure = false; // collect the retention statistics (pps_render --level-diag) even without the gain
 };
 

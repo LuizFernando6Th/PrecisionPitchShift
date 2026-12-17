@@ -800,6 +800,15 @@ void contractTests(std::uint64_t seed) {
         std::snprintf(g_buf, sizeof(g_buf), "(without %.3f dB, with %.3f dB [|.|<=0.10, and without it must lose >= 0.3 dB])", offDb, onDb);
         check(std::fabs(onDb) <= 0.10 && offDb <= -0.3, "noise 440->444: level compensation restores the level (|dRMS| <= 0.10 dB)", g_buf);
 
+        Signal t(kN, 0.0);
+        for (std::size_t i = 0; i < kN; ++i) {
+            const double ti = static_cast<double>(i) / kSr;
+            t[i] = 0.2 * std::sin(2.0 * kPi * 440.0 * ti) + 0.1 * std::sin(2.0 * kPi * 3000.0 * ti + 1.0);
+        }
+        const double tOn = interiorDb(t, [](pps::EngineConfig& c) { c.levelComp = true; }, kShift);
+        std::snprintf(g_buf, sizeof(g_buf), "(%.3f dB [|.|<=0.10])", tOn);
+        check(std::fabs(tOn) <= 0.10, "two stable tones 440->444: level compensation leaves the level alone (|dRMS| <= 0.10 dB)", g_buf);
+
         Signal ya, yb;
         interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = false; }, kShift, &ya);
         interiorDb(x, [](pps::EngineConfig& c) { c.levelComp = false; c.levelMeasure = true; }, kShift, &yb);

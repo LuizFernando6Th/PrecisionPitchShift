@@ -8,8 +8,9 @@
 namespace pps {
 
 namespace {
-constexpr double kPrior = 4.0;       // frames WITH SIGNAL of confidence before a gain is trusted in full
-constexpr double kActive = 1e-9;      // per-frame target energy (output units) below which a frame carries no information
+constexpr double kPrior = 4.0;     // frames WITH SIGNAL of confidence before a gain is trusted in full
+constexpr double kActive = 1e-9;   // per-frame target energy (output units) below which a frame carries no information
+constexpr double kPi = 3.14159265358979323846;
 }
 
 void LevelControl::configure(const LevelConfig& cfg, std::size_t fftSize, double sampleRate, int hop,
@@ -17,7 +18,6 @@ void LevelControl::configure(const LevelConfig& cfg, std::size_t fftSize, double
     cfg_ = cfg;
     factor_ = factor;
     comp_ = cfg.compensate && std::fabs(factor - 1.0) > 1e-9;
-    cum_.assign(fftSize / 2 + 2, 0.0);
     n_ = fftSize;
     nb_ = fftSize / 2 + 1;
     g_ = olaGain;
@@ -27,24 +27,40 @@ void LevelControl::configure(const LevelConfig& cfg, std::size_t fftSize, double
     lambda_ = cfg.tauSec > 0.0 ? std::exp(-hopSec / cfg.tauSec) : 0.0;
     lambdaFast_ = cfg.fastTauSec > 0.0 ? std::exp(-hopSec / cfg.fastTauSec) : 0.0;
     warm_ = std::max(0, static_cast<int>(fftSize / static_cast<std::size_t>(hop)) - 1);
-    // band edges (bins): [0, minHz*2^(i/b), ...] up to the last bin; at least 3 bins per band
-    edge_.clear();
-    edge_.push_back(0);
+    // the Hann kernel (1/2, -1/4, -1/4) gives the spectrum of w*IFFT(S) without a transform
+    hannKernel_ = true;
+    for (std::size_t i = 0; i < n_ && hannKernel_; ++i)
+        if (std::fabs(window_[i] - (0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(n_)))) > 1e-12)
+            hannKernel_ = false;
+    // band edges (bins): DC .. minHz, then bandsPerOctave up to splitHz, then bandsPerOctaveHigh; >= 3 bins per band
     const double binHz = sampleRate / static_cast<double>(fftSize);
-    const int bpo = std::max(1, cfg.bandsPerOctave);
-    for (int i = 0;; ++i) {
-        const double f = cfg.minHz * std::pow(2.0, static_cast<double>(i) / bpo);
+    binHz_ = binHz;
+    std::vector<std::size_t> edge{0};
+    const int lo = std::max(1, cfg.bandsPerOctave), hi = std::max(1, cfg.bandsPerOctaveHigh);
+    double f = cfg.minHz;
+    while (true) {
         const std::size_t k = static_cast<std::size_t>(std::llround(f / binHz));
         if (k + 3 >= nb_) break;
-        if (k >= edge_.back() + 3) edge_.push_back(k);
+        if (k >= edge.back() + 3) edge.push_back(k);
+        f *= std::pow(2.0, 1.0 / (f < cfg.splitHz ? lo : hi));
     }
-    if (nb_ - edge_.back() < 3 && edge_.size() > 1) edge_.pop_back();
-    edge_.push_back(nb_);
-    const std::size_t nbands = edge_.size() - 1;
-    center_.assign(nbands, 0.0);
-    for (std::size_t b = 0; b < nbands; ++b)
-        center_[b] = 0.5 * static_cast<double>(edge_[b] + edge_[b + 1] - 1);
-    // ideal built from the input frames needs sum_{d>=1} w^2[i + d*hop]
+    if (nb_ - edge.back() < 3 && edge.size() > 1) edge.pop_back();
+    edge.push_back(nb_);
+    const std::size_t nbands = edge.size() - 1;
+    centre_.assign(nbands, 0.0);
+    for (std::size_t b = 0; b < nbands; ++b) centre_[b] = 0.5 * static_cast<double>(edge[b] + edge[b + 1] - 1);
+    // soft partition of unity: triangles between neighbouring centres, flat below the first and above the last
+    bandA_.assign(nb_, 0);
+    fracB_.assign(nb_, 0.0);
+    std::size_t b = 0;
+    for (std::size_t k = 0; k < nb_; ++k) {
+        const double kk = static_cast<double>(k);
+        while (b + 1 < nbands && kk > centre_[b + 1]) ++b;
+        if (nbands == 1 || kk <= centre_[0]) { bandA_[k] = 0; fracB_[k] = 0.0; }
+        else if (kk >= centre_[nbands - 1]) { bandA_[k] = nbands - 2; fracB_[k] = 1.0; }
+        else { bandA_[k] = b; fracB_[k] = (kk - centre_[b]) / (centre_[b + 1] - centre_[b]); }
+    }
+    // the ideal built from the input frames needs sum_{d>=1} w^2[i + d*hop]
     wprev_.assign(n_, 0.0);
     for (std::size_t i = 0; i < n_; ++i)
         for (std::size_t j = i + static_cast<std::size_t>(hop); j < n_; j += static_cast<std::size_t>(hop))
@@ -53,6 +69,18 @@ void LevelControl::configure(const LevelConfig& cfg, std::size_t fftSize, double
     specAo_.assign(nb_, {});
     specQ_.assign(nb_, {});
     work_.resize(n_);
+    // DFT of c[i] = g^2 (w^2[i] + 2 wprev[i]) at 0..kShadowJ (c is smooth, so the rest is negligible; checked in measure mode)
+    chatRe_.assign(kShadowJ + 1, 0.0);
+    chatIm_.assign(kShadowJ + 1, 0.0);
+    for (std::size_t i = 0; i < n_; ++i) {
+        const double c = g_ * g_ * (window_[i] * window_[i] + 2.0 * wprev_[i]);
+        for (int m = 0; m <= kShadowJ; ++m) {
+            const double ang = 2.0 * kPi * static_cast<double>(m) * static_cast<double>(i) / static_cast<double>(n_);
+            chatRe_[static_cast<std::size_t>(m)] += c * std::cos(ang);
+            chatIm_[static_cast<std::size_t>(m)] -= c * std::sin(ang);
+        }
+    }
+    pad_.assign(nb_ + 2 * kShadowJ, {});
     windowedPtr_.assign(static_cast<std::size_t>(numChannels), nullptr);
     st_.assign(static_cast<std::size_t>(numChannels), Chan{});
     for (auto& s : st_) {
@@ -64,13 +92,21 @@ void LevelControl::configure(const LevelConfig& cfg, std::size_t fftSize, double
         s.postB.assign(nbands, 0.0);
         s.inB.assign(nbands, 0.0);
         s.tgtB.assign(nbands, 0.0);
-        s.tot.bandTgtIn.assign(nbands, 0.0);
-        s.tot.bandDE.assign(nbands, 0.0);
-        s.tot.bandTarget.assign(nbands, 0.0);
-        s.tot.bandPre.assign(nbands, 0.0);
-        s.tot.bandIn.assign(nbands, 0.0);
+        s.ein.assign(nb_, 0.0);
+        s.sh.assign(nb_, 0.0);
+        clearTotals(s);
     }
-    for (auto& v : scratchB_) v.assign(nbands, 0.0);
+    for (auto& v : scratch_) v.assign(nbands, 0.0);
+}
+
+void LevelControl::clearTotals(Chan& s) {
+    const std::size_t nbands = centre_.size();
+    s.tot = LevelTotals{};
+    s.tot.bandDE.assign(nbands, 0.0);
+    s.tot.bandTarget.assign(nbands, 0.0);
+    s.tot.bandPre.assign(nbands, 0.0);
+    s.tot.bandIn.assign(nbands, 0.0);
+    s.tot.bandTgtIn.assign(nbands, 0.0);
 }
 
 void LevelControl::resetEstimator() {
@@ -93,23 +129,8 @@ void LevelControl::setFactor(double factor) {
 }
 
 void LevelControl::reset() {
-    for (auto& s : st_) {
-        s.frame = 0;
-        s.neff = 0.0;
-        s.fnum = s.fden = s.fneff = 0.0;
-        s.gainFast = 1.0;
-        std::fill(s.num.begin(), s.num.end(), 0.0);
-        std::fill(s.den.begin(), s.den.end(), 0.0);
-        std::fill(s.gainBand.begin(), s.gainBand.end(), 1.0);
-        std::fill(s.gainBin.begin(), s.gainBin.end(), 1.0);
-        const auto nbands = s.num.size();
-        s.tot = LevelTotals{};
-        s.tot.bandDE.assign(nbands, 0.0);
-        s.tot.bandTarget.assign(nbands, 0.0);
-        s.tot.bandPre.assign(nbands, 0.0);
-        s.tot.bandIn.assign(nbands, 0.0);
-        s.tot.bandTgtIn.assign(nbands, 0.0);
-    }
+    resetEstimator();
+    for (auto& s : st_) { s.frame = 0; clearTotals(s); }
 }
 
 double LevelControl::bandGainDb(int ch, std::size_t b) const {
@@ -121,77 +142,112 @@ void LevelControl::beginFrame(int ch, const std::complex<double>* specA, std::co
                               const double* windowedInput) {
     Chan& s = st_[static_cast<std::size_t>(ch)];
     windowedPtr_[static_cast<std::size_t>(ch)] = windowedInput;
-    const std::size_t nbands = edge_.size() - 1;
-    const double invN = 1.0 / static_cast<double>(n_);
-    cum_[0] = 0.0;
-    for (std::size_t k = 0; k < nb_; ++k)
-        cum_[k + 1] = cum_[k] + ((k == 0 || k == nb_ - 1) ? 1.0 : 2.0) * std::norm(specA[k]);
-    // frontier between bins e-1 and e sits at frequency (e-0.5) bins; the ideal moves it to (e-0.5)/factor
-    auto cumAt = [&](std::size_t e) {
-        if (e == 0) return 0.0;
-        if (e >= nb_) e = nb_;
-        double pos = (static_cast<double>(e) - 0.5) / factor_ + 0.5;
-        pos = std::min(std::max(pos, 0.0), static_cast<double>(nb_));
-        const std::size_t i = std::min(static_cast<std::size_t>(pos), nb_ - 1);
-        return cum_[i] + (pos - static_cast<double>(i)) * (cum_[i + 1] - cum_[i]);
-    };
-    for (std::size_t b = 0; b < nbands; ++b)
-        s.tgtB[b] = std::max(0.0, cumAt(edge_[b + 1]) - cumAt(edge_[b])) * invN;
-    for (std::size_t b = 0; b < nbands; ++b) {
-        double pre = 0.0, post = 0.0, in = 0.0;
-        for (std::size_t k = edge_[b]; k < edge_[b + 1]; ++k) {
-            const double wk = (k == 0 || k == nb_ - 1) ? 1.0 : 2.0;
-            const double p = std::norm(specS[k]);
-            pre += wk * p;
-            in += wk * std::norm(specA[k]);
-            if (comp_) {
-                specS[k] *= s.gainBin[k];
-                post += wk * std::norm(specS[k]);
-            } else {
-                post += wk * p;
-            }
+    std::fill(s.preB.begin(), s.preB.end(), 0.0);
+    std::fill(s.postB.begin(), s.postB.end(), 0.0);
+    std::fill(s.inB.begin(), s.inB.end(), 0.0);
+    std::fill(s.tgtB.begin(), s.tgtB.end(), 0.0);
+    for (std::size_t k = 0; k < nb_; ++k) {
+        const double e = ((k == 0 || k == nb_ - 1) ? 1.0 : 2.0) * std::norm(specA[k]);
+        s.ein[k] = e;
+        add(s.inB, k, e);
+    }
+    // consistent increment of the input, per bin (see the header): q_k = (1/N^2) Re{ c0 |U_k|^2 + 2 sum_m c[m] U_k conj(U_{k+m}) }
+    {
+        const std::size_t J = static_cast<std::size_t>(kShadowJ);
+        for (std::size_t k = 0; k < nb_; ++k) pad_[J + k] = specA[k];
+        for (std::size_t j = 1; j <= J; ++j) {
+            pad_[J - j] = std::conj(specA[j]);                       // U_{-j} = conj(U_j)
+            pad_[J + nb_ - 1 + j] = std::conj(specA[nb_ - 1 - j]);   // U_{N/2+j} = conj(U_{N/2-j})
         }
-        s.preB[b] = pre * invN;
-        s.postB[b] = post * invN;
-        s.inB[b] = in * invN;
+        const double invN2 = 1.0 / (static_cast<double>(n_) * static_cast<double>(n_));
+        for (std::size_t k = 0; k < nb_; ++k) {
+            const std::complex<double> uk = pad_[J + k];
+            double acc = chatRe_[0] * std::norm(uk);
+            for (std::size_t m = 1; m <= J; ++m) {
+                const std::complex<double> p = uk * std::conj(pad_[J + k + m]);
+                acc += 2.0 * (chatRe_[m] * p.real() - chatIm_[m] * p.imag());
+            }
+            s.sh[k] = ((k == 0 || k == nb_ - 1) ? 1.0 : 2.0) * acc * invN2;
+        }
+    }
+    const double invF = 1.0 / factor_;
+    for (std::size_t k = 0; k < nb_; ++k) {
+        const double wk = (k == 0 || k == nb_ - 1) ? 1.0 : 2.0;
+        const double pre = wk * std::norm(specS[k]);
+        add(s.preB, k, pre);
+        if (comp_) {
+            specS[k] *= s.gainBin[k];
+            add(s.postB, k, wk * std::norm(specS[k]));
+        } else {
+            add(s.postB, k, pre);
+        }
+        // energy the ideal shifted signal has in this bin: the input density at k/factor, divided by factor
+        const double pos = static_cast<double>(k) * invF;
+        const std::size_t i = static_cast<std::size_t>(pos);
+        if (i < nb_) {
+            const double fr = pos - static_cast<double>(i);
+            const double v = s.sh[i] * (1.0 - fr) + (i + 1 < nb_ ? s.sh[i + 1] * fr : 0.0);
+            add(s.tgtB, k, v * invF);
+        }
+    }
+    const double invN = 1.0 / static_cast<double>(n_);
+    for (std::size_t b = 0; b < centre_.size(); ++b) {
+        s.preB[b] *= invN; s.postB[b] *= invN; s.inB[b] *= invN;   // (the reference already carries 1/N^2)
     }
 }
 
-void LevelControl::endFrame(int ch, const double* ola, const double* synthFrame) {
+void LevelControl::endFrame(int ch, const std::complex<double>* specS, const double* ola, const double* synthFrame) {
     Chan& s = st_[static_cast<std::size_t>(ch)];
-    const std::size_t nbands = edge_.size() - 1;
-    if (s.frame < warm_) { ++s.frame; return; }
-    for (std::size_t i = 0; i < n_; ++i) tmp_[i] = g_ * window_[i] * synthFrame[i];
-    rfft(tmp_.data(), specAo_.data(), n_, work_);
+    const std::size_t nbands = centre_.size();
+    double tgtTot = 0.0;
+    for (std::size_t b = 0; b < nbands; ++b) tgtTot += s.tgtB[b];
+    const bool measureFrame = s.frame >= warm_;
+    const bool totalSkip = !(tgtTot > kActive);
+    if (!measureFrame) { ++s.frame; return; }
+
+    // ---- spectrum of the gained frame a = g*w*IFFT(S) and of the OLA buffer before the frame is added
+    if (hannKernel_) {
+        for (std::size_t k = 0; k < nb_; ++k) {
+            const std::complex<double> lo = k == 0 ? std::conj(specS[1]) : specS[k - 1];
+            const std::complex<double> hi = k + 1 == nb_ ? std::conj(specS[nb_ - 2]) : specS[k + 1];
+            specAo_[k] = g_ * (0.5 * specS[k] - 0.25 * (lo + hi));
+        }
+    } else {
+        for (std::size_t i = 0; i < n_; ++i) tmp_[i] = g_ * window_[i] * synthFrame[i];
+        rfft(tmp_.data(), specAo_.data(), n_, work_);
+    }
     rfft(ola, specQ_.data(), n_, work_);
     const double invN = 1.0 / static_cast<double>(n_);
-    double dE = 0.0, ea = 0.0, cross = 0.0;
-    for (std::size_t b = 0; b < nbands; ++b) {
-        double e = 0.0, c = 0.0;
-        for (std::size_t k = edge_[b]; k < edge_[b + 1]; ++k) {
-            const double wk = (k == 0 || k == nb_ - 1) ? 1.0 : 2.0;
-            e += wk * std::norm(specAo_[k]);
-            c += wk * 2.0 * (specAo_[k].real() * specQ_[k].real() + specAo_[k].imag() * specQ_[k].imag());
-        }
-        e *= invN; c *= invN;
-        scratchB_[0][b] = e + c;
-        ea += e; cross += c; dE += e + c;
+    std::vector<double>& dEb = scratch_[0];
+    std::fill(dEb.begin(), dEb.end(), 0.0);
+    double ea = 0.0, cross = 0.0;
+    for (std::size_t k = 0; k < nb_; ++k) {
+        const double wk = (k == 0 || k == nb_ - 1) ? 1.0 : 2.0;
+        const double e = wk * std::norm(specAo_[k]);
+        const double c = wk * 2.0 * (specAo_[k].real() * specQ_[k].real() + specAo_[k].imag() * specQ_[k].imag());
+        add(dEb, k, e + c);
+        ea += e; cross += c;
     }
+    ea *= invN; cross *= invN;
+    for (std::size_t b = 0; b < nbands; ++b) dEb[b] *= invN;
+    const double dE = ea + cross;
+
     LevelTotals& t = s.tot;
     ++t.frames;
     double sIn = 0.0, sPre = 0.0, sPost = 0.0;
     for (std::size_t b = 0; b < nbands; ++b) {
         sIn += s.inB[b]; sPre += s.preB[b]; sPost += s.postB[b];
-        t.bandDE[b] += scratchB_[0][b];
+        t.bandDE[b] += dEb[b];
         t.bandTarget[b] += g_ * s.postB[b];
         t.bandPre[b] += s.preB[b];
         t.bandIn[b] += s.inB[b];
-        t.bandTgtIn[b] += g_ * s.tgtB[b];
-        t.tgtIn += g_ * s.tgtB[b];
+        t.bandTgtIn[b] += s.tgtB[b];
     }
+    t.tgtIn += tgtTot;
     t.inEnergy += sIn; t.sPre += sPre; t.sPost += sPost;
     t.dE += dE; t.ea += ea; t.cross += cross;
     if (cfg_.measure) {
+        for (std::size_t i = 0; i < n_; ++i) tmp_[i] = g_ * window_[i] * synthFrame[i];
         double dt = 0.0;
         for (std::size_t i = 0; i < n_; ++i) dt += tmp_[i] * tmp_[i] + 2.0 * tmp_[i] * ola[i];
         t.dETime += dt;
@@ -205,37 +261,56 @@ void LevelControl::endFrame(int ch, const double* ola, const double* synthFrame)
         }
         t.ea0 += g_ * g_ * e0;
         t.cross0 += 2.0 * g_ * g_ * x0;
+        double shf = 0.0;
+        for (std::size_t k = 0; k < nb_; ++k) shf += s.sh[k];
+        t.shadowFreq += shf;
+        const double sht = g_ * g_ * (e0 + 2.0 * x0);
+        t.maxRelErrShadow = std::max(t.maxRelErrShadow, std::fabs(shf - sht) / std::max(std::fabs(sht), 1e-300));
     }
     if (comp_) {
         double rawW = 0.0, tgtS = 0.0;
         for (std::size_t b = 0; b < nbands; ++b) {
+            s.num[b] *= lambda_;
+            s.den[b] *= lambda_;
+            if (!(s.tgtB[b] > 1e-20)) continue;
             // the increment measured with the gain applied, brought back to gain 1 (scale law dE ~ G^2)
-            const double raw = s.postB[b] > 1e-300 ? scratchB_[0][b] * (s.preB[b] / s.postB[b]) : scratchB_[0][b];
-            const double tgt = g_ * (cfg_.referenceInput ? s.tgtB[b] : s.preB[b]);
-            s.num[b] = lambda_ * s.num[b] + raw;
-            s.den[b] = lambda_ * s.den[b] + tgt;
+            const double raw = s.postB[b] > 1e-300 ? dEb[b] * (s.preB[b] / s.postB[b]) : dEb[b];
+            const double tgt = s.tgtB[b];
+            s.num[b] += raw;
+            s.den[b] += tgt;
             rawW += s.gainBand[b] * s.gainBand[b] * raw;
             tgtS += tgt;
         }
-        s.neff = lambda_ * s.neff + (tgtS > kActive ? 1.0 : 0.0);
-        updateGains(s, rawW, tgtS);
+        s.neff *= lambda_;
+        if (!totalSkip) s.neff += 1.0;
+        updateGains(s, !totalSkip, rawW, tgtS);
     }
     ++s.frame;
 }
 
-void LevelControl::updateGains(Chan& s, double rawWeighted, double target) {
-    const std::size_t nbands = edge_.size() - 1;
+void LevelControl::updateGains(Chan& s, bool useFast, double rawWeighted, double target) {
+    const std::size_t nbands = centre_.size();
     const double conf = s.neff / (s.neff + kPrior);
     for (std::size_t b = 0; b < nbands; ++b) {
-        if (!(s.den[b] > 1e-20) || !(s.num[b] > 0.0)) continue; // silence: keep the last gain
-        double gain = 1.0 / std::sqrt(s.num[b] / s.den[b]);
+        double num = s.num[b], den = s.den[b];
+        if (cfg_.linkHz > 0.0 && centre_[b] * binHz_ >= cfg_.linkHz) { // noise-like HF: the loss does not depend on the channel
+            num = den = 0.0;
+            for (const Chan& o : st_) { num += o.num[b]; den += o.den[b]; }
+        }
+        if (!(den > 1e-20) || !(num > 0.0)) continue; // no usable history: keep the last gain
+        double gain = 1.0 / std::sqrt(num / den);
         gain = std::min(std::max(gain, 1.0 / maxGain_), maxGain_);
         s.gainBand[b] = std::exp(conf * std::log(gain));
     }
     if (lambdaFast_ > 0.0) {
-        s.fnum = lambdaFast_ * s.fnum + rawWeighted;
-        s.fden = lambdaFast_ * s.fden + target;
-        s.fneff = lambdaFast_ * s.fneff + (target > kActive ? 1.0 : 0.0);
+        s.fnum *= lambdaFast_;
+        s.fden *= lambdaFast_;
+        s.fneff *= lambdaFast_;
+        if (useFast && target > kActive) {
+            s.fnum += rawWeighted;
+            s.fden += target;
+            s.fneff += 1.0;
+        }
         if (s.fden > 1e-20 && s.fnum > 0.0) {
             const double lim = std::pow(10.0, 1.5 / 20.0); // the fast stage only trims: +-1.5 dB
             double gf = std::sqrt(s.fden / s.fnum);
@@ -243,15 +318,12 @@ void LevelControl::updateGains(Chan& s, double rawWeighted, double target) {
             s.gainFast = std::exp((s.fneff / (s.fneff + kPrior)) * std::log(gf));
         }
     }
-    // per-bin gain: linear in dB between band centres, flat outside the first/last centre
-    std::size_t b = 0;
+    // per-bin gain with the same soft weights that measure the bands
     for (std::size_t k = 0; k < nb_; ++k) {
-        const double kk = static_cast<double>(k);
-        while (b + 1 < nbands && kk > center_[b + 1]) ++b;
-        if (nbands == 1 || kk <= center_[0]) { s.gainBin[k] = s.gainBand[0] * s.gainFast; continue; }
-        if (kk >= center_[nbands - 1]) { s.gainBin[k] = s.gainBand[nbands - 1] * s.gainFast; continue; }
-        const double a = (kk - center_[b]) / (center_[b + 1] - center_[b]);
-        s.gainBin[k] = s.gainFast * std::exp((1.0 - a) * std::log(s.gainBand[b]) + a * std::log(s.gainBand[b + 1]));
+        const std::size_t j = bandA_[k];
+        const double f = fracB_[k];
+        const double lg = f > 0.0 ? (1.0 - f) * std::log(s.gainBand[j]) + f * std::log(s.gainBand[j + 1]) : std::log(s.gainBand[j]);
+        s.gainBin[k] = s.gainFast * std::exp(lg);
     }
 }
 
